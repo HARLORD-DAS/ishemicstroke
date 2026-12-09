@@ -1,0 +1,21 @@
+fastapi==0.139.0
+uvicorn==0.51.0
+pydantic==2.13.4
+pydantic-settings==2.15.0
+python-dotenv==1.2.2
+python-multipart==0.0.32
+httpx==0.28.1
+PyJWT==2.15.1
+cryptography==46.0.7
+nibabel==5.2.0
+SimpleITK==2.3.1
+numpy==1.26.4
+scipy==1.15.3
+scikit-image==0.25.2
+Pillow==10.4.0
+pandas==2.3.3
+pytest==9.1.1
+# Optional runtime packages for local DeepISLES / MONAI execution (see docs/model_integration.md):
+# torch
+# monai
+# supabase

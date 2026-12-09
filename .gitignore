@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.coverage
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.local
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+backend/.env
+frontend/.env
+
+# Medical Imaging Data & Weights (never commit large datasets or model binaries)
+data/ISLES-2022/sub-*
+data/ISLES-2022/*.zip
+data/ISLES-2022/*.7z
+data/uploads/
+data/outputs/
+model/DeepIsles/weights/
+model/DeepIsles/*.7z
+*.nii
+*.nii.gz
+*.mha
+*.7z
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.log

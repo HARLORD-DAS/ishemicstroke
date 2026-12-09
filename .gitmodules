@@ -1,0 +1,3 @@
+[submodule "model/DeepIsles"]
+	path = model/DeepIsles
+	url = https://github.com/ezequieldlrosa/DeepIsles.git
