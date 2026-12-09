@@ -1,24 +1,11 @@
 import React, { useState } from 'react';
-import { HeartPulse, ShieldAlert } from 'lucide-react';
+import { HeartPulse } from 'lucide-react';
 import { api } from '../services/api';
-
-const GBD_REGIONS = [
-  'Andean Latin America', 'Australasia', 'Caribbean', 'Central Asia', 'Central Europe',
-  'Central Latin America', 'Central Sub-Saharan Africa', 'East Asia', 'Eastern Europe',
-  'Eastern Sub-Saharan Africa', 'High-income Asia Pacific', 'High-income North America',
-  'North Africa and Middle East', 'Oceania', 'South Asia', 'South-East Asia',
-  'Southern Latin America', 'Southern Sub-Saharan Africa', 'Tropical Latin America',
-  'Western Europe', 'Western Sub-Saharan Africa',
-];
 
 export default function ClinicalModule({ activeCase, clinicalResult, onClinicalAnalyzed }) {
   const [form, setForm] = useState({
     patient_age_years: '',
     patient_sex: 'unknown',
-    smoking_status: 'unknown',
-    diabetes_history: '',
-    prior_cvd_or_stroke: '',
-    who_gbd_region: '',
     systolic_bp: '',
     diastolic_bp: '',
     heart_rate: '',
@@ -51,10 +38,6 @@ export default function ClinicalModule({ activeCase, clinicalResult, onClinicalA
         mri_case_id: activeCase?.case_id || null,
         patient_age_years: numOrNull(form.patient_age_years),
         patient_sex: form.patient_sex,
-        smoking_status: form.smoking_status,
-        diabetes_history: form.diabetes_history === '' ? null : form.diabetes_history === 'true',
-        prior_cvd_or_stroke: form.prior_cvd_or_stroke === '' ? null : form.prior_cvd_or_stroke === 'true',
-        who_gbd_region: form.who_gbd_region || null,
         systolic_bp: numOrNull(form.systolic_bp),
         diastolic_bp: numOrNull(form.diastolic_bp),
         heart_rate: numOrNull(form.heart_rate),
@@ -86,64 +69,28 @@ export default function ClinicalModule({ activeCase, clinicalResult, onClinicalA
       <div className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title"><HeartPulse size={20} /> Stage 6 — Clinical Parameter Entry &amp; Analysis</h2>
-            <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-              Patient-entered clinical measurements kept strictly separated from MRI lesion segmentation
+            <h2 className="card-title"><HeartPulse size={20} /> Clinical Parameters</h2>
+            <div style={{ fontSize: '0.83rem', color: 'var(--text-secondary)' }}>
+              Enter vital signs, ECG, blood glucose, CBC, and lipid profile to check for abnormal findings alongside the MRI scan
             </div>
           </div>
-          <span className="badge badge-blue">No Synthetic Values</span>
         </div>
 
         {error && <div className="alert-box alert-error">{error}</div>}
 
         <form onSubmit={handleSubmit}>
-          <h4 style={{ color: 'var(--blue-900)', margin: '0 0 8px' }}>Demographics &amp; WHO CVD Framework Inputs</h4>
-          <div className="grid-4" style={{ marginBottom: 14 }}>
+          <div className="grid-2" style={{ marginBottom: 14 }}>
             <div>
-              <label className="field-label">Age (years)</label>
-              <input className="input" type="number" min={0} max={125} value={form.patient_age_years} onChange={(e) => setField('patient_age_years', e.target.value)} />
+              <label className="field-label">Patient Age (years)</label>
+              <input className="input" type="number" min={0} max={125} value={form.patient_age_years} onChange={(e) => setField('patient_age_years', e.target.value)} placeholder="Optional" />
             </div>
             <div>
-              <label className="field-label">Biological Sex</label>
+              <label className="field-label">Sex</label>
               <select className="select" value={form.patient_sex} onChange={(e) => setField('patient_sex', e.target.value)}>
-                <option value="unknown">Unspecified</option>
+                <option value="unknown">Prefer not to specify</option>
                 <option value="male">Male</option>
                 <option value="female">Female</option>
                 <option value="other">Other</option>
-              </select>
-            </div>
-            <div>
-              <label className="field-label">Smoking Status</label>
-              <select className="select" value={form.smoking_status} onChange={(e) => setField('smoking_status', e.target.value)}>
-                <option value="unknown">Unspecified</option>
-                <option value="never">Never</option>
-                <option value="former">Former</option>
-                <option value="current">Current</option>
-              </select>
-            </div>
-            <div>
-              <label className="field-label">Prior CVD / Stroke History</label>
-              <select className="select" value={form.prior_cvd_or_stroke} onChange={(e) => setField('prior_cvd_or_stroke', e.target.value)}>
-                <option value="">Unspecified</option>
-                <option value="true">Yes (Established CVD / Stroke)</option>
-                <option value="false">No (Primary Prevention)</option>
-              </select>
-            </div>
-            <div>
-              <label className="field-label">Diabetes History</label>
-              <select className="select" value={form.diabetes_history} onChange={(e) => setField('diabetes_history', e.target.value)}>
-                <option value="">Unspecified</option>
-                <option value="true">Yes</option>
-                <option value="false">No</option>
-              </select>
-            </div>
-            <div>
-              <label className="field-label">WHO GBD Region</label>
-              <select className="select" value={form.who_gbd_region} onChange={(e) => setField('who_gbd_region', e.target.value)}>
-                <option value="">Select GBD Region</option>
-                {GBD_REGIONS.map((r) => (
-                  <option key={r} value={r}>{r}</option>
-                ))}
               </select>
             </div>
           </div>
@@ -154,31 +101,31 @@ export default function ClinicalModule({ activeCase, clinicalResult, onClinicalA
               <div className="grid-2" style={{ marginBottom: 12 }}>
                 <div>
                   <label className="field-label">Systolic BP (mmHg)</label>
-                  <input className="input" type="number" step="0.1" value={form.systolic_bp} onChange={(e) => setField('systolic_bp', e.target.value)} />
+                  <input className="input" type="number" step="0.1" value={form.systolic_bp} onChange={(e) => setField('systolic_bp', e.target.value)} placeholder="e.g. 120" />
                 </div>
                 <div>
                   <label className="field-label">Diastolic BP (mmHg)</label>
-                  <input className="input" type="number" step="0.1" value={form.diastolic_bp} onChange={(e) => setField('diastolic_bp', e.target.value)} />
+                  <input className="input" type="number" step="0.1" value={form.diastolic_bp} onChange={(e) => setField('diastolic_bp', e.target.value)} placeholder="e.g. 80" />
                 </div>
                 <div>
                   <label className="field-label">Heart Rate (bpm)</label>
-                  <input className="input" type="number" step="1" value={form.heart_rate} onChange={(e) => setField('heart_rate', e.target.value)} />
+                  <input className="input" type="number" step="1" value={form.heart_rate} onChange={(e) => setField('heart_rate', e.target.value)} placeholder="e.g. 72" />
                 </div>
                 <div>
                   <label className="field-label">ECG Rhythm</label>
-                  <input className="input" type="text" placeholder="e.g., Sinus rhythm, AFib" value={form.ecg_rhythm} onChange={(e) => setField('ecg_rhythm', e.target.value)} />
+                  <input className="input" type="text" placeholder="e.g. Normal sinus, AFib" value={form.ecg_rhythm} onChange={(e) => setField('ecg_rhythm', e.target.value)} />
                 </div>
               </div>
               <div style={{ marginBottom: 12 }}>
-                <label className="field-label">ECG Findings</label>
-                <input className="input" type="text" placeholder="Optional ECG interpretation notes" value={form.ecg_findings} onChange={(e) => setField('ecg_findings', e.target.value)} />
+                <label className="field-label">ECG Notes</label>
+                <input className="input" type="text" placeholder="Any ST/T wave or conduction findings" value={form.ecg_findings} onChange={(e) => setField('ecg_findings', e.target.value)} />
               </div>
 
               <h4 style={{ color: 'var(--blue-900)', margin: '0 0 8px' }}>Blood Glucose</h4>
               <div className="grid-3">
                 <div>
-                  <label className="field-label">Glucose Value</label>
-                  <input className="input" type="number" step="0.1" value={form.glucose_value} onChange={(e) => setField('glucose_value', e.target.value)} />
+                  <label className="field-label">Glucose Level</label>
+                  <input className="input" type="number" step="0.1" value={form.glucose_value} onChange={(e) => setField('glucose_value', e.target.value)} placeholder="e.g. 95" />
                 </div>
                 <div>
                   <label className="field-label">Units</label>
@@ -188,7 +135,7 @@ export default function ClinicalModule({ activeCase, clinicalResult, onClinicalA
                   </select>
                 </div>
                 <div>
-                  <label className="field-label">Status</label>
+                  <label className="field-label">Test Type</label>
                   <select className="select" value={form.glucose_fasting_status} onChange={(e) => setField('glucose_fasting_status', e.target.value)}>
                     <option value="fasting">Fasting</option>
                     <option value="random">Random</option>
@@ -242,7 +189,7 @@ export default function ClinicalModule({ activeCase, clinicalResult, onClinicalA
 
           <div style={{ marginTop: 16 }}>
             <button className="btn btn-primary" type="submit" disabled={submitting}>
-              {submitting ? 'Validating & Analyzing...' : 'Analyze Clinical Parameters'}
+              {submitting ? 'Evaluating Clinical Parameters...' : 'Evaluate Clinical Findings'}
             </button>
           </div>
         </form>
@@ -251,20 +198,20 @@ export default function ClinicalModule({ activeCase, clinicalResult, onClinicalA
       {clinicalResult && (
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title">Clinical Parameter Reference Evaluation</h3>
+            <h3 className="card-title">Clinical Parameter Findings</h3>
             <div style={{ display: 'flex', gap: 8 }}>
               <span className="badge badge-green">Normal: {clinicalResult.normal_count}</span>
-              <span className="badge badge-red">Abnormal / Borderline: {clinicalResult.abnormal_count}</span>
+              <span className="badge badge-red">Flagged: {clinicalResult.abnormal_count}</span>
             </div>
           </div>
 
           {clinicalResult.abnormal_flags.length > 0 ? (
-            <table className="table" style={{ marginBottom: 16 }}>
+            <table className="table">
               <thead>
                 <tr>
-                  <th>Parameter</th>
-                  <th>Measured</th>
-                  <th>Reference Range</th>
+                  <th>Measurement</th>
+                  <th>Result</th>
+                  <th>Normal Range</th>
                   <th>Status</th>
                   <th>Interpretation</th>
                 </tr>
@@ -296,29 +243,10 @@ export default function ClinicalModule({ activeCase, clinicalResult, onClinicalA
               </tbody>
             </table>
           ) : (
-            <p style={{ color: 'var(--text-secondary)' }}>No numeric clinical values entered to classify.</p>
+            <p style={{ color: 'var(--text-secondary)', margin: 0 }}>
+              Enter one or more measurements above to view clinical interpretations.
+            </p>
           )}
-
-          <div className="alert-box alert-info">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, marginBottom: 6 }}>
-              <ShieldAlert size={16} /> {clinicalResult.who_cvd_framework.framework_name}
-            </div>
-            <div style={{ fontSize: '0.83rem', marginBottom: 6 }}>
-              <strong>Eligible Population:</strong> {clinicalResult.who_cvd_framework.eligible_population}
-            </div>
-            <div style={{ fontSize: '0.83rem', marginBottom: 6 }}>
-              <strong>Applicable to Current Record:</strong>{' '}
-              {clinicalResult.who_cvd_framework.is_applicable_to_current_record ? 'Input criteria met (Primary Prevention only)' : 'Not Applicable'}
-            </div>
-            <ul style={{ margin: '0 0 6px 18px', padding: 0, fontSize: '0.82rem' }}>
-              {clinicalResult.who_cvd_framework.eligibility_reasons.map((r, i) => (
-                <li key={i}>{r}</li>
-              ))}
-              {clinicalResult.who_cvd_framework.limitations_and_disclaimer.map((d, i) => (
-                <li key={`d-${i}`}>{d}</li>
-              ))}
-            </ul>
-          </div>
         </div>
       )}
     </div>

@@ -62,7 +62,7 @@ class PreprocessRequest(BaseModel):
 
 
 class LesionVolumeMetrics(BaseModel):
-    mask_source: Literal["ai_predicted", "expert_annotated"]
+    mask_source: Literal["ai_predicted", "expert_annotated", "dwi_adc_preview"]
     voxel_count: int
     voxel_spacing_mm: List[float]
     voxel_volume_mm3: float
@@ -74,7 +74,7 @@ class LesionVolumeMetrics(BaseModel):
 
 class Mesh3DResponse(BaseModel):
     case_id: str
-    mask_source: Literal["ai_predicted", "expert_annotated"]
+    mask_source: Literal["ai_predicted", "expert_annotated", "dwi_adc_preview"]
     vertex_count: int
     face_count: int
     vertices: List[float]
@@ -83,3 +83,6 @@ class Mesh3DResponse(BaseModel):
     centroid_mm: List[float]
     bounds_mm: Dict[str, List[float]]
     volume: LesionVolumeMetrics
+    brain_vertices: Optional[List[float]] = None
+    brain_normals: Optional[List[float]] = None
+    brain_faces: Optional[List[int]] = None

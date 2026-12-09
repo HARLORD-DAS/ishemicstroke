@@ -3,10 +3,14 @@
 import base64
 from io import BytesIO
 from pathlib import Path
+import shutil
+import tempfile
 from typing import Any, Dict, List, Literal, Optional, Tuple
+import zipfile
 import nibabel as nib
 import numpy as np
 from PIL import Image
+from scipy import ndimage
 import SimpleITK as sitk
 from skimage import measure
 
@@ -14,7 +18,7 @@ from app.schemas.mri import LesionVolumeMetrics, Mesh3DResponse, SpatialMetadata
 from app.services.volume_service import compute_lesion_volume
 
 
-ALLOWED_EXTENSIONS = (".nii.gz", ".nii", ".mha")
+ALLOWED_EXTENSIONS = (".nii.gz", ".nii", ".mha", ".dcm", ".zip")
 
 
 def is_supported_mri_filename(filename: str) -> bool:
@@ -22,24 +26,55 @@ def is_supported_mri_filename(filename: str) -> bool:
     return any(lower.endswith(ext) for ext in ALLOWED_EXTENSIONS)
 
 
+def _read_sitk_to_nifti(src_path: Path, tmp_nii: Path) -> nib.Nifti1Image:
+    """Convert .mha, .dcm, or zipped DICOM series to a NIfTI image via SimpleITK."""
+    lower = src_path.name.lower()
+    if lower.endswith(".zip"):
+        extract_dir = Path(tempfile.mkdtemp(prefix="cerebra_dcm_"))
+        try:
+            with zipfile.ZipFile(src_path, "r") as zf:
+                zf.extractall(extract_dir)
+            reader = sitk.ImageSeriesReader()
+            dicom_names = reader.GetGDCMSeriesFileNames(str(extract_dir))
+            if not dicom_names:
+                dcm_files = sorted(str(p) for p in extract_dir.rglob("*.dcm"))
+                if not dcm_files:
+                    raise ValueError("ZIP archive contains no readable DICOM (.dcm) slices.")
+                dicom_names = dcm_files
+            if len(dicom_names) == 1:
+                sitk_img = sitk.ReadImage(dicom_names[0])
+            else:
+                reader.SetFileNames(dicom_names)
+                sitk_img = reader.Execute()
+            sitk.WriteImage(sitk_img, str(tmp_nii))
+        finally:
+            shutil.rmtree(extract_dir, ignore_errors=True)
+    else:
+        sitk_img = sitk.ReadImage(str(src_path))
+        sitk.WriteImage(sitk_img, str(tmp_nii))
+    return nib.load(str(tmp_nii))
+
+
 def convert_to_canonical_nifti(src_path: Path, dst_nii_gz: Path, is_mask: bool = False) -> SpatialMetadata:
-    """Load .nii/.nii.gz/.mha, handle 4D DWI, reorient to RAS canonical space, and save .nii.gz."""
+    """Load .nii/.nii.gz/.mha/.dcm/.zip, handle 2D/4D volumes, reorient to RAS, and save .nii.gz."""
     dst_nii_gz.parent.mkdir(parents=True, exist_ok=True)
     lower = src_path.name.lower()
 
-    if lower.endswith(".mha"):
-        sitk_img = sitk.ReadImage(str(src_path))
+    if lower.endswith((".mha", ".dcm", ".zip")):
         tmp_nii = dst_nii_gz.with_name(dst_nii_gz.stem + "_tmp.nii.gz")
-        sitk.WriteImage(sitk_img, str(tmp_nii))
-        img = nib.load(str(tmp_nii))
+        img = _read_sitk_to_nifti(src_path, tmp_nii)
+        data = np.asarray(img.get_fdata())
+        affine = img.affine.copy()
         tmp_nii.unlink(missing_ok=True)
     else:
         img = nib.load(str(src_path))
+        data = np.asarray(img.get_fdata())
+        affine = img.affine.copy()
 
-    data = np.asarray(img.get_fdata())
     is_4d_collapsed = False
-
-    if data.ndim == 4:
+    if data.ndim == 2:
+        data = data[:, :, np.newaxis]
+    elif data.ndim == 4:
         if data.shape[-1] in (1, 2):
             data = data[..., -1]
             is_4d_collapsed = True
@@ -53,7 +88,7 @@ def convert_to_canonical_nifti(src_path: Path, dst_nii_gz: Path, is_mask: bool =
     else:
         data = data.astype(np.float32)
 
-    clean_img = nib.Nifti1Image(data, img.affine)
+    clean_img = nib.Nifti1Image(data, affine)
     canonical = nib.as_closest_canonical(clean_img)
     canon_data = np.asarray(canonical.get_fdata())
     if is_mask:
@@ -84,7 +119,7 @@ def resample_to_reference(
     output_path: Path,
     is_mask: bool = False,
 ) -> Dict[str, Any]:
-    """Resample moving volume onto reference DWI physical grid using SimpleITK world coordinates."""
+    """Resample moving volume onto reference grid using SimpleITK world coordinates."""
     fixed = sitk.ReadImage(str(reference_path))
     moving = sitk.ReadImage(str(moving_path))
 
@@ -100,7 +135,7 @@ def resample_to_reference(
             sitk.WriteImage(moving, str(output_path))
         return {
             "resampled": False,
-            "reason": "Already aligned to reference DWI grid",
+            "reason": "Already aligned to reference grid",
             "output_size": list(fixed.GetSize()),
             "output_spacing_mm": [round(float(s), 4) for s in fixed.GetSpacing()],
         }
@@ -150,52 +185,116 @@ def preprocess_case_volumes(
     expert_mask_src: Optional[Path],
     align_to_dwi: bool = True,
 ) -> Dict[str, Any]:
-    """Stage 2 preprocessing: validate, canonicalize, align to DWI, preserve spatial metadata."""
+    """Stage 2 preprocessing: validate, canonicalize, align modalities, preserve spatial metadata."""
     prep_dir = workspace_dir / "preprocessed"
     prep_dir.mkdir(parents=True, exist_ok=True)
 
-    if dwi_src is None or not dwi_src.exists():
-        raise ValueError("DWI MRI volume is required for ischemic stroke preprocessing.")
+    # Prefer DWI as reference grid; fall back cleanly to ADC or FLAIR if single-modality upload
+    sources = [("dwi", dwi_src), ("adc", adc_src), ("flair", flair_src)]
+    available = [(name, p) for name, p in sources if p is not None and p.exists()]
+    if not available:
+        raise ValueError("At least one brain MRI scan (DWI, ADC, or FLAIR) is required.")
 
-    dwi_out = prep_dir / "dwi_canonical.nii.gz"
-    dwi_meta = convert_to_canonical_nifti(dwi_src, dwi_out, is_mask=False)
-    stats: Dict[str, Any] = {"dwi": compute_intensity_stats(dwi_out)}
-    alignment: Dict[str, Any] = {"dwi": {"reference": True, "dimensions": dwi_meta.dimensions}}
+    ref_name, ref_src = available[0]
+    ref_out = prep_dir / f"{ref_name}_canonical.nii.gz"
+    ref_meta = convert_to_canonical_nifti(ref_src, ref_out, is_mask=False)
+    stats: Dict[str, Any] = {ref_name: compute_intensity_stats(ref_out)}
+    alignment: Dict[str, Any] = {ref_name: {"reference": True, "dimensions": ref_meta.dimensions}}
 
-    if adc_src and adc_src.exists():
-        adc_canon = prep_dir / "adc_canonical.nii.gz"
-        convert_to_canonical_nifti(adc_src, adc_canon, is_mask=False)
+    for mod_name, mod_src in available[1:]:
+        canon_path = prep_dir / f"{mod_name}_canonical.nii.gz"
+        convert_to_canonical_nifti(mod_src, canon_path, is_mask=False)
         if align_to_dwi:
-            adc_aligned = prep_dir / "adc_aligned.nii.gz"
-            alignment["adc"] = resample_to_reference(adc_canon, dwi_out, adc_aligned, is_mask=False)
+            aligned_path = prep_dir / f"{mod_name}_aligned.nii.gz"
+            alignment[mod_name] = resample_to_reference(canon_path, ref_out, aligned_path, is_mask=False)
         else:
-            adc_aligned = adc_canon
-        stats["adc"] = compute_intensity_stats(adc_aligned)
-
-    if flair_src and flair_src.exists():
-        flair_canon = prep_dir / "flair_canonical.nii.gz"
-        convert_to_canonical_nifti(flair_src, flair_canon, is_mask=False)
-        if align_to_dwi:
-            flair_aligned = prep_dir / "flair_aligned.nii.gz"
-            alignment["flair"] = resample_to_reference(flair_canon, dwi_out, flair_aligned, is_mask=False)
-        else:
-            flair_aligned = flair_canon
-        stats["flair"] = compute_intensity_stats(flair_aligned)
+            aligned_path = canon_path
+        stats[mod_name] = compute_intensity_stats(aligned_path)
 
     if expert_mask_src and expert_mask_src.exists():
         msk_canon = prep_dir / "expert_mask_canonical.nii.gz"
         convert_to_canonical_nifti(expert_mask_src, msk_canon, is_mask=True)
         if align_to_dwi:
             msk_aligned = prep_dir / "expert_mask_aligned.nii.gz"
-            alignment["expert_mask"] = resample_to_reference(msk_canon, dwi_out, msk_aligned, is_mask=True)
+            alignment["expert_mask"] = resample_to_reference(msk_canon, ref_out, msk_aligned, is_mask=True)
 
     return {
         "status": "completed",
+        "reference_modality": ref_name,
         "canonical_orientation": "RAS",
-        "reference_spatial_metadata": dwi_meta.model_dump(),
+        "reference_spatial_metadata": ref_meta.model_dump(),
         "alignment": alignment,
         "intensity_normalization_stats": stats,
     }
+
+
+def compute_diffusion_screening_mask(
+    dwi_path: Optional[Path],
+    adc_path: Optional[Path],
+) -> Tuple[Optional[np.ndarray], Dict[str, Any]]:
+    """Compute a descriptive DWI-hyperintense / ADC-hypointense screening mask from actual intensities.
+
+    Strictly a quantitative intensity-quantile observation, NOT an AI segmentation mask.
+    """
+    if not dwi_path or not dwi_path.exists():
+        return None, {}
+
+    dwi_img = nib.load(str(dwi_path))
+    dwi_arr = np.asarray(dwi_img.get_fdata(), dtype=np.float32)
+    fg_mask = dwi_arr > 0
+    fg_count = int(np.count_nonzero(fg_mask))
+    if fg_count == 0:
+        return None, {}
+
+    dwi_p98 = float(np.percentile(dwi_arr[fg_mask], 98))
+    if adc_path and adc_path.exists():
+        adc_arr = np.asarray(nib.load(str(adc_path)).get_fdata(), dtype=np.float32)
+        if adc_arr.shape == dwi_arr.shape:
+            adc_p15 = float(np.percentile(adc_arr[fg_mask], 15))
+            raw_mask = fg_mask & (dwi_arr >= dwi_p98) & (adc_arr <= adc_p15)
+            mode = "dwi_adc_concordance"
+        else:
+            adc_p15 = None
+            raw_mask = fg_mask & (dwi_arr >= dwi_p98)
+            mode = "dwi_hyperintensity_only"
+    else:
+        adc_p15 = None
+        raw_mask = fg_mask & (dwi_arr >= dwi_p98)
+        mode = "dwi_hyperintensity_only"
+
+    # Keep clusters of >= 4 connected voxels to suppress isolated single-voxel noise
+    labeled, n_comp = ndimage.label(raw_mask, structure=np.ones((3, 3, 3), dtype=np.int32))
+    if n_comp > 0:
+        counts = np.bincount(labeled.ravel())
+        keep = counts >= 4
+        keep[0] = False
+        clean_mask = keep[labeled]
+    else:
+        clean_mask = raw_mask
+
+    zooms = [float(z) for z in dwi_img.header.get_zooms()[:3]]
+    vox_vol_mm3 = float(zooms[0] * zooms[1] * zooms[2])
+    vox_count = int(np.count_nonzero(clean_mask))
+
+    peak_slices = {
+        "axial": int(np.argmax(clean_mask.sum(axis=(0, 1)))) if vox_count > 0 else dwi_arr.shape[2] // 2,
+        "coronal": int(np.argmax(clean_mask.sum(axis=(0, 2)))) if vox_count > 0 else dwi_arr.shape[1] // 2,
+        "sagittal": int(np.argmax(clean_mask.sum(axis=(1, 2)))) if vox_count > 0 else dwi_arr.shape[0] // 2,
+    }
+    _, clean_comp = ndimage.label(clean_mask, structure=np.ones((3, 3, 3), dtype=np.int32))
+
+    info = {
+        "mode": mode,
+        "dwi_p98_threshold": round(dwi_p98, 3),
+        "adc_p15_threshold": round(adc_p15, 3) if adc_p15 is not None else None,
+        "concordant_hyper_dwi_hypo_adc_voxels": vox_count,
+        "concordant_volume_ml": round((vox_count * vox_vol_mm3) / 1000.0, 4),
+        "concordant_volume_mm3": round(vox_count * vox_vol_mm3, 3),
+        "cluster_count": int(clean_comp),
+        "brain_foreground_voxels": fg_count,
+        "peak_slices": peak_slices,
+    }
+    return clean_mask, info
 
 
 def _extract_2d_plane(vol: np.ndarray, plane: str, slice_idx: int) -> Tuple[np.ndarray, int]:
@@ -203,7 +302,6 @@ def _extract_2d_plane(vol: np.ndarray, plane: str, slice_idx: int) -> Tuple[np.n
     if plane == "axial":
         max_idx = vol.shape[2] - 1
         idx = max(0, min(slice_idx, max_idx))
-        # RAS: x=R, y=A -> rotate 90 deg CCW so Anterior is up and Left/Right is standard
         sl = np.rot90(vol[:, :, idx], k=1)
         return sl, max_idx
     if plane == "coronal":
@@ -225,11 +323,14 @@ def render_slice_base64(
     slice_index: int,
     expert_mask_path: Optional[Path] = None,
     ai_mask_path: Optional[Path] = None,
+    dwi_path: Optional[Path] = None,
+    adc_path: Optional[Path] = None,
     show_expert: bool = True,
     show_ai: bool = True,
+    show_diffusion_preview: bool = False,
     overlay_opacity: float = 0.45,
 ) -> Dict[str, Any]:
-    """Render a 2D MRI slice with separate color-coded overlays for Expert and AI masks."""
+    """Render a 2D MRI slice with color-coded overlays for Expert, AI, and Diffusion Screening."""
     img = nib.load(str(modality_path))
     vol = np.asarray(img.get_fdata(), dtype=np.float32)
     zooms = [float(z) for z in img.header.get_zooms()[:3]]
@@ -237,7 +338,6 @@ def render_slice_base64(
     sl, max_idx = _extract_2d_plane(vol, plane, slice_index)
     idx = max(0, min(slice_index, max_idx))
 
-    # Robust contrast windowing (1st-99.5th percentile on nonzero brain tissue)
     fg = vol[vol > 0]
     if fg.size > 16:
         lo = float(np.percentile(fg, 1.0))
@@ -252,6 +352,17 @@ def render_slice_base64(
 
     alpha = float(np.clip(overlay_opacity, 0.0, 1.0))
 
+    # Optional pre-segmentation diffusion-restriction screening highlight: Amber (#F59E0B)
+    preview_pixels = 0
+    if show_diffusion_preview and dwi_path and dwi_path.exists():
+        diff_mask, _ = compute_diffusion_screening_mask(dwi_path, adc_path)
+        if diff_mask is not None and diff_mask.shape == vol.shape:
+            p_sl, _ = _extract_2d_plane(diff_mask, plane, idx)
+            preview_pixels = int(np.count_nonzero(p_sl))
+            if preview_pixels > 0:
+                color = np.array([245.0, 158.0, 11.0], dtype=np.float32)
+                rgb[p_sl] = (1.0 - alpha) * rgb[p_sl] + alpha * color
+
     # Expert-annotated mask overlay: Emerald Green (#10B981)
     expert_pixels = 0
     if show_expert and expert_mask_path and expert_mask_path.exists():
@@ -263,7 +374,7 @@ def render_slice_base64(
                 color = np.array([16.0, 185.0, 129.0], dtype=np.float32)
                 rgb[m_sl] = (1.0 - alpha) * rgb[m_sl] + alpha * color
 
-    # AI-predicted mask overlay: Cobalt/Crimson-Amber (#EF4444) so overlap shows distinct blend
+    # AI-predicted mask overlay: Red (#EF4444)
     ai_pixels = 0
     if show_ai and ai_mask_path and ai_mask_path.exists():
         a_vol = np.asarray(nib.load(str(ai_mask_path)).get_fdata()) > 0.5
@@ -276,7 +387,6 @@ def render_slice_base64(
 
     pil_img = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8), mode="RGB")
 
-    # Adjust physical pixel aspect ratio for non-isotropic slices (e.g. thick Z slices)
     if plane == "axial":
         aspect = zooms[1] / max(zooms[0], 1e-6)
     elif plane == "coronal":
@@ -301,22 +411,45 @@ def render_slice_base64(
         "voxel_spacing_mm": [round(z, 4) for z in zooms],
         "expert_mask_pixels_on_slice": expert_pixels,
         "ai_mask_pixels_on_slice": ai_pixels,
+        "diffusion_preview_pixels_on_slice": preview_pixels,
         "image_base64_png": b64,
     }
+
+
+def _extract_surface_arrays(
+    binary_vol: np.ndarray,
+    zooms: Tuple[float, float, float],
+    center_mm: Optional[np.ndarray] = None,
+    step_size: int = 1,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Run marching cubes on a 3D binary mask and return vertices, normals, faces, centroid_mm."""
+    padded = np.pad(binary_vol.astype(np.float32), pad_width=1, mode="constant", constant_values=0.0)
+    verts, faces, normals, _ = measure.marching_cubes(
+        padded,
+        level=0.5,
+        spacing=zooms,
+        step_size=step_size,
+        allow_degenerate=False,
+    )
+    verts = verts - np.array(zooms, dtype=np.float32)
+    centroid = verts.mean(axis=0) if center_mm is None else center_mm
+    centered = verts - centroid
+    return centered, normals, faces, centroid
 
 
 def build_3d_lesion_mesh(
     case_id: str,
     mask_path: Path,
     mask_source: Literal["ai_predicted", "expert_annotated"],
+    brain_ref_path: Optional[Path] = None,
 ) -> Mesh3DResponse:
-    """Reconstruct actual 3D lesion surface geometry via Marching Cubes on binary mask."""
+    """Reconstruct actual 3D lesion surface geometry (and optional patient brain envelope)."""
     vol_metrics: LesionVolumeMetrics = compute_lesion_volume(mask_path, mask_source)
     img = nib.load(str(mask_path))
     data = (np.asarray(img.get_fdata()) > 0.5).astype(np.float32)
     zooms = tuple(float(z) for z in img.header.get_zooms()[:3])
 
-    if vol_metrics.voxel_count == 0 or np.max(data) < 0.5:
+    if vol_metrics.voxel_count == 0 or np.max(data) < 0.5 or min(data.shape) < 2:
         return Mesh3DResponse(
             case_id=case_id,
             mask_source=mask_source,
@@ -330,21 +463,17 @@ def build_3d_lesion_mesh(
             volume=vol_metrics,
         )
 
-    # Pad volume by 1 voxel on all sides so boundary lesions always form closed surfaces
-    padded = np.pad(data, pad_width=1, mode="constant", constant_values=0.0)
-    verts, faces, normals, _ = measure.marching_cubes(
-        padded,
-        level=0.5,
-        spacing=zooms,
-        allow_degenerate=False,
-    )
-    # Remove 1-voxel padding offset
-    verts = verts - np.array(zooms, dtype=np.float32)
-    centroid = verts.mean(axis=0)
-    centered_verts = verts - centroid
+    centered_verts, normals, faces, centroid = _extract_surface_arrays(data, zooms)
 
-    bounds_min = centered_verts.min(axis=0).tolist()
-    bounds_max = centered_verts.max(axis=0).tolist()
+    brain_v, brain_n, brain_f = None, None, None
+    if brain_ref_path and brain_ref_path.exists():
+        b_img = nib.load(str(brain_ref_path))
+        b_data = np.asarray(b_img.get_fdata(), dtype=np.float32) > 0
+        if b_data.shape == data.shape and np.count_nonzero(b_data) > 64 and min(b_data.shape) >= 6:
+            bv, bn, bf, _ = _extract_surface_arrays(b_data, zooms, center_mm=centroid, step_size=2)
+            brain_v = [round(float(v), 3) for v in bv.ravel()]
+            brain_n = [round(float(n), 3) for n in bn.ravel()]
+            brain_f = [int(f) for f in bf.ravel()]
 
     return Mesh3DResponse(
         case_id=case_id,
@@ -356,10 +485,86 @@ def build_3d_lesion_mesh(
         faces=[int(f) for f in faces.ravel()],
         centroid_mm=[round(float(c), 3) for c in centroid.tolist()],
         bounds_mm={
-            "min": [round(float(v), 3) for v in bounds_min],
-            "max": [round(float(v), 3) for v in bounds_max],
+            "min": [round(float(v), 3) for v in centered_verts.min(axis=0).tolist()],
+            "max": [round(float(v), 3) for v in centered_verts.max(axis=0).tolist()],
         },
         volume=vol_metrics,
+        brain_vertices=brain_v,
+        brain_normals=brain_n,
+        brain_faces=brain_f,
+    )
+
+
+def build_3d_preview_mesh(
+    case_id: str,
+    ref_mri_path: Path,
+    dwi_path: Optional[Path] = None,
+    adc_path: Optional[Path] = None,
+) -> Mesh3DResponse:
+    """Reconstruct patient-specific 3D brain surface + DWI/ADC diffusion-restricted preview."""
+    img = nib.load(str(ref_mri_path))
+    vol = np.asarray(img.get_fdata(), dtype=np.float32)
+    zooms = tuple(float(z) for z in img.header.get_zooms()[:3])
+    vox_vol = float(zooms[0] * zooms[1] * zooms[2])
+
+    brain_mask = vol > 0
+    diff_mask, info = compute_diffusion_screening_mask(dwi_path or ref_mri_path, adc_path)
+    if diff_mask is None:
+        diff_mask = np.zeros_like(brain_mask, dtype=bool)
+
+    vox_count = int(np.count_nonzero(diff_mask))
+    vol_metrics = LesionVolumeMetrics(
+        mask_source="dwi_adc_preview",
+        voxel_count=vox_count,
+        voxel_spacing_mm=[round(z, 4) for z in zooms],
+        voxel_volume_mm3=round(vox_vol, 6),
+        volume_mm3=round(vox_count * vox_vol, 3),
+        volume_ml=round((vox_count * vox_vol) / 1000.0, 4),
+        lesion_component_count=int(info.get("cluster_count", 0)),
+        bounding_box_voxel=None,
+    )
+
+    if np.count_nonzero(brain_mask) < 32 or min(brain_mask.shape) < 4:
+        return Mesh3DResponse(
+            case_id=case_id,
+            mask_source="dwi_adc_preview",
+            vertex_count=0,
+            face_count=0,
+            vertices=[],
+            normals=[],
+            faces=[],
+            centroid_mm=[0.0, 0.0, 0.0],
+            bounds_mm={"min": [0.0, 0.0, 0.0], "max": [0.0, 0.0, 0.0]},
+            volume=vol_metrics,
+        )
+
+    step = 2 if min(brain_mask.shape) >= 24 else 1
+    brain_v, brain_n, brain_f, brain_center = _extract_surface_arrays(brain_mask, zooms, step_size=step)
+
+    if vox_count > 0 and min(diff_mask.shape) >= 2:
+        verts, normals, faces, _ = _extract_surface_arrays(diff_mask, zooms, center_mm=brain_center)
+    else:
+        verts = np.empty((0, 3), dtype=np.float32)
+        normals = np.empty((0, 3), dtype=np.float32)
+        faces = np.empty((0, 3), dtype=np.int32)
+
+    return Mesh3DResponse(
+        case_id=case_id,
+        mask_source="dwi_adc_preview",
+        vertex_count=int(verts.shape[0]),
+        face_count=int(faces.shape[0]),
+        vertices=[round(float(v), 3) for v in verts.ravel()],
+        normals=[round(float(n), 3) for n in normals.ravel()],
+        faces=[int(f) for f in faces.ravel()],
+        centroid_mm=[round(float(c), 3) for c in brain_center.tolist()],
+        bounds_mm={
+            "min": [round(float(v), 3) for v in brain_v.min(axis=0).tolist()],
+            "max": [round(float(v), 3) for v in brain_v.max(axis=0).tolist()],
+        },
+        volume=vol_metrics,
+        brain_vertices=[round(float(v), 3) for v in brain_v.ravel()],
+        brain_normals=[round(float(n), 3) for n in brain_n.ravel()],
+        brain_faces=[int(f) for f in brain_f.ravel()],
     )
 
 
@@ -372,10 +577,7 @@ def compute_mri_dataset_interpretation(
     expert_mask_path: Optional[Path],
     indexed_reference_cases: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Compute real quantitative MRI descriptors and compare geometry against ISLES 2022 reference cases.
-
-    Does NOT synthesize or fabricate lesion segmentation masks.
-    """
+    """Compute real quantitative MRI findings and compare geometry against ISLES 2022 cases."""
     modality_profiles: Dict[str, Any] = {}
     ref_shape: Optional[List[int]] = None
     ref_spacing: Optional[List[float]] = None
@@ -387,7 +589,7 @@ def compute_mri_dataset_interpretation(
         arr = np.asarray(img.get_fdata(), dtype=np.float32)
         zooms = [round(float(z), 4) for z in img.header.get_zooms()[:3]]
         shape = [int(d) for d in arr.shape[:3]]
-        if mod_name == "dwi":
+        if ref_shape is None:
             ref_shape = shape
             ref_spacing = zooms
         fg = arr[arr > 0]
@@ -404,35 +606,8 @@ def compute_mri_dataset_interpretation(
             "max": round(float(np.max(arr)), 3),
         }
 
-    # Real cross-modality diffusion restriction overlap descriptor (DWI high + ADC low within foreground)
-    # Note: Reported strictly as an intensity-quantile observation, NOT an AI lesion segmentation.
-    diffusion_observation: Optional[Dict[str, Any]] = None
-    if dwi_path and dwi_path.exists() and adc_path and adc_path.exists():
-        dwi_arr = np.asarray(nib.load(str(dwi_path)).get_fdata(), dtype=np.float32)
-        adc_arr = np.asarray(nib.load(str(adc_path)).get_fdata(), dtype=np.float32)
-        if dwi_arr.shape == adc_arr.shape:
-            fg_mask = dwi_arr > 0
-            fg_count = int(np.count_nonzero(fg_mask))
-            if fg_count > 0:
-                dwi_p98 = float(np.percentile(dwi_arr[fg_mask], 98))
-                adc_fg = adc_arr[fg_mask]
-                adc_p15 = float(np.percentile(adc_fg, 15))
-                concordant_voxels = int(np.count_nonzero(fg_mask & (dwi_arr >= dwi_p98) & (adc_arr <= adc_p15)))
-                zooms = [float(z) for z in nib.load(str(dwi_path)).header.get_zooms()[:3]]
-                vox_vol_ml = float(zooms[0] * zooms[1] * zooms[2]) / 1000.0
-                diffusion_observation = {
-                    "dwi_p98_threshold": round(dwi_p98, 3),
-                    "adc_p15_threshold": round(adc_p15, 3),
-                    "concordant_hyper_dwi_hypo_adc_voxels": concordant_voxels,
-                    "concordant_volume_ml": round(concordant_voxels * vox_vol_ml, 4),
-                    "brain_foreground_voxels": fg_count,
-                    "note": (
-                        "Descriptive DWI (top 2% foreground) / ADC (bottom 15% foreground) concordance "
-                        "computed from actual voxel intensities; not a DeepISLES segmentation mask."
-                    ),
-                }
+    _, diffusion_observation = compute_diffusion_screening_mask(dwi_path, adc_path)
 
-    # Dataset geometry comparison against indexed ISLES 2022 / sample cases
     dataset_comparisons: List[Dict[str, Any]] = []
     for ref in indexed_reference_cases[:10]:
         sp = ref.get("spatial_metadata") or {}
@@ -458,9 +633,39 @@ def compute_mri_dataset_interpretation(
     isles_ready = bool(dwi_path and dwi_path.exists() and adc_path and adc_path.exists())
     ensemble_ready = bool(isles_ready and flair_path and flair_path.exists())
 
+    # Plain-English findings summary for clinicians/researchers
+    findings_summary: List[str] = []
+    loaded_mods = [m.upper() for m in ("dwi", "adc", "flair") if m in modality_profiles]
+    findings_summary.append(
+        f"Validated and aligned {len(loaded_mods)} MRI sequence(s): {', '.join(loaded_mods)} "
+        f"(matrix {ref_shape[0]}×{ref_shape[1]}×{ref_shape[2]}, spacing {ref_spacing[0]}×{ref_spacing[1]}×{ref_spacing[2]} mm)."
+        if ref_shape and ref_spacing
+        else "MRI sequence validated."
+    )
+    if diffusion_observation:
+        vol_ml = diffusion_observation["concordant_volume_ml"]
+        clusters = diffusion_observation["cluster_count"]
+        pk = diffusion_observation["peak_slices"]
+        if diffusion_observation["mode"] == "dwi_adc_concordance":
+            findings_summary.append(
+                f"Detected {clusters} focal region(s) showing concurrent high DWI signal and low ADC values "
+                f"(suspected diffusion restriction totaling {vol_ml:.2f} mL; strongest around Axial slice {pk['axial']}, "
+                f"Coronal {pk['coronal']}, Sagittal {pk['sagittal']})."
+            )
+        else:
+            findings_summary.append(
+                f"Detected {clusters} focal hyperintense DWI region(s) totaling {vol_ml:.2f} mL "
+                f"(peak Axial slice {pk['axial']}). Upload an ADC map to confirm true diffusion restriction."
+            )
+    if not isles_ready:
+        findings_summary.append(
+            "Both DWI and ADC scans are required to run full DeepISLES stroke lesion segmentation."
+        )
+
     return {
         "case_id": case_id,
         "case_label": case_label,
+        "findings_summary": findings_summary,
         "deepisles_input_compatibility": {
             "dwi_present": bool(dwi_path and dwi_path.exists()),
             "adc_present": bool(adc_path and adc_path.exists()),
@@ -472,6 +677,6 @@ def compute_mri_dataset_interpretation(
             "reference_spacing_mm": ref_spacing,
         },
         "modality_profiles": modality_profiles,
-        "diffusion_observation": diffusion_observation,
+        "diffusion_observation": diffusion_observation or None,
         "dataset_reference_comparison": dataset_comparisons,
     }

@@ -232,7 +232,7 @@ class CaseStore:
         return record
 
     def _find_raw(self, raw_dir: Path, mod: str) -> Optional[Path]:
-        for ext in (".nii.gz", ".nii", ".mha"):
+        for ext in (".nii.gz", ".nii", ".mha", ".dcm", ".zip"):
             p = raw_dir / f"{mod}{ext}"
             if p.exists():
                 return p

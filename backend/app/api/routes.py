@@ -2,6 +2,7 @@
 
 from dataclasses import asdict
 from pathlib import Path
+import shutil
 from typing import Any, Dict, Literal, Optional
 import uuid
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
@@ -34,6 +35,7 @@ from app.services.deepisles_service import DeepIslesService, DeepIslesUnavailabl
 from app.services.evaluation_service import evaluate_segmentation
 from app.services.mri_service import (
     build_3d_lesion_mesh,
+    build_3d_preview_mesh,
     compute_mri_dataset_interpretation,
     is_supported_mri_filename,
     render_slice_base64,
@@ -173,19 +175,24 @@ async def interpret_case_with_dataset(
 
 @router.post("/mri/upload")
 async def upload_mri_case(
-    case_label: str = Form(...),
-    dwi: UploadFile = File(...),
+    case_label: str = Form("Uploaded Stroke Case"),
+    dwi: Optional[UploadFile] = File(default=None),
     adc: Optional[UploadFile] = File(default=None),
     flair: Optional[UploadFile] = File(default=None),
     expert_mask: Optional[UploadFile] = File(default=None),
     user: AuthUser = Depends(optional_research_user),
 ) -> Dict[str, Any]:
+    if not any(f is not None and f.filename for f in (dwi, adc, flair)):
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload at least one brain MRI scan (DWI, ADC, or FLAIR).",
+        )
     uploads = {"dwi": dwi, "adc": adc, "flair": flair, "expert_mask": expert_mask}
     for mod, f in uploads.items():
         if f is not None and f.filename and not is_supported_mri_filename(f.filename):
             raise HTTPException(
                 status_code=400,
-                detail=f"Unsupported file format for {mod}. Expected .nii, .nii.gz, or .mha.",
+                detail=f"Unsupported file format for {mod}. Expected .nii, .nii.gz, .mha, .dcm, or DICOM .zip.",
             )
 
     settings = get_settings()
@@ -198,7 +205,16 @@ async def upload_mri_case(
             if f is None or not f.filename:
                 continue
             lower = f.filename.lower()
-            ext = ".nii.gz" if lower.endswith(".nii.gz") else (".mha" if lower.endswith(".mha") else ".nii")
+            if lower.endswith(".nii.gz"):
+                ext = ".nii.gz"
+            elif lower.endswith(".mha"):
+                ext = ".mha"
+            elif lower.endswith(".dcm"):
+                ext = ".dcm"
+            elif lower.endswith(".zip"):
+                ext = ".zip"
+            else:
+                ext = ".nii"
             dst = tmp_dir / f"{mod}{ext}"
             content = await f.read()
             if len(content) == 0:
@@ -212,20 +228,16 @@ async def upload_mri_case(
             case_label=case_label.strip() or "Uploaded Stroke Case",
             raw_files=raw_files,
         )
-        # Preserve clean raw files inside case directory
         case_raw_dir = store.case_dir(record.case_id) / "raw"
         case_raw_dir.mkdir(parents=True, exist_ok=True)
         for mod, src in raw_files.items():
-            src.replace(case_raw_dir / src.name)
+            shutil.move(str(src), str(case_raw_dir / src.name))
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"MRI validation/preprocessing failed: {exc}") from exc
     finally:
-        if tmp_dir.exists():
-            for leftover in tmp_dir.glob("*"):
-                leftover.unlink(missing_ok=True)
-            tmp_dir.rmdir()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     record_dict = asdict(record)
     await sync_mri_case(user, record_dict)
@@ -367,6 +379,7 @@ async def get_mri_slice(
     result_id: Optional[str] = Query(default=None),
     show_expert: bool = Query(True),
     show_ai: bool = Query(True),
+    show_diffusion_preview: bool = Query(False),
     overlay_opacity: float = Query(0.45, ge=0.0, le=1.0),
     user: AuthUser = Depends(optional_research_user),
 ) -> Dict[str, Any]:
@@ -381,6 +394,8 @@ async def get_mri_slice(
 
     expert_path = store.get_modality_path(case_id, "expert_mask", preprocessed=True)
     ai_path = store.get_predicted_mask_path(result_id) if result_id else None
+    dwi_path = store.get_modality_path(case_id, "dwi", preprocessed=True)
+    adc_path = store.get_modality_path(case_id, "adc", preprocessed=True)
 
     return render_slice_base64(
         modality_path=mod_path,
@@ -388,8 +403,11 @@ async def get_mri_slice(
         slice_index=slice_index,
         expert_mask_path=expert_path,
         ai_mask_path=ai_path,
+        dwi_path=dwi_path,
+        adc_path=adc_path,
         show_expert=show_expert,
         show_ai=show_ai,
+        show_diffusion_preview=show_diffusion_preview,
         overlay_opacity=overlay_opacity,
     )
 
@@ -397,7 +415,7 @@ async def get_mri_slice(
 @router.get("/mri/mesh3d", response_model=Mesh3DResponse)
 async def get_3d_lesion_mesh(
     case_id: str = Query(...),
-    mask_source: Literal["ai_predicted", "expert_annotated"] = Query("expert_annotated"),
+    mask_source: Literal["ai_predicted", "expert_annotated", "dwi_adc_preview"] = Query("dwi_adc_preview"),
     result_id: Optional[str] = Query(default=None),
     user: AuthUser = Depends(optional_research_user),
 ) -> Mesh3DResponse:
@@ -406,6 +424,22 @@ async def get_3d_lesion_mesh(
     if case is None:
         raise HTTPException(status_code=404, detail=f"Case '{case_id}' not found.")
     assert_resource_owner(case.user_id, user)
+
+    dwi_path = store.get_modality_path(case_id, "dwi", preprocessed=True)
+    adc_path = store.get_modality_path(case_id, "adc", preprocessed=True)
+    flair_path = store.get_modality_path(case_id, "flair", preprocessed=True)
+    brain_ref = dwi_path or adc_path or flair_path
+
+    if mask_source == "dwi_adc_preview":
+        if brain_ref is None or not brain_ref.exists():
+            raise HTTPException(status_code=404, detail="No MRI volume available for 3D reconstruction.")
+        return build_3d_preview_mesh(
+            case_id=case_id,
+            ref_mri_path=brain_ref,
+            dwi_path=dwi_path,
+            adc_path=adc_path,
+        )
+
     if mask_source == "expert_annotated":
         mask_path = store.get_modality_path(case_id, "expert_mask", preprocessed=True)
         if mask_path is None or not mask_path.exists():
@@ -417,7 +451,12 @@ async def get_3d_lesion_mesh(
         if mask_path is None or not mask_path.exists():
             raise HTTPException(status_code=404, detail="AI-predicted mask is not available.")
 
-    return build_3d_lesion_mesh(case_id=case_id, mask_path=mask_path, mask_source=mask_source)
+    return build_3d_lesion_mesh(
+        case_id=case_id,
+        mask_path=mask_path,
+        mask_source=mask_source,
+        brain_ref_path=brain_ref,
+    )
 
 
 @router.post("/clinical/analyze", response_model=ClinicalAnalysisResponse)

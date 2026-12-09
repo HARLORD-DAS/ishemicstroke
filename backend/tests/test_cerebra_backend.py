@@ -243,15 +243,23 @@ def test_fastapi_end_to_end_real_sample_and_upload(tmp_path: Path, monkeypatch):
     assert act.json()["case"]["has_dwi"] is True
     assert act.json()["case"]["preprocessing_status"] == "completed"
 
-    # 3. Slice rendering & dataset interpretation on real sub-strokecase0001
-    sl = client.get("/api/mri/slice", params={"case_id": case_id, "modality": "dwi", "plane": "axial", "slice_index": 30})
+    # 3. Slice rendering, 3D preview & dataset interpretation on real sub-strokecase0001
+    sl = client.get(
+        "/api/mri/slice",
+        params={"case_id": case_id, "modality": "dwi", "plane": "axial", "slice_index": 30, "show_diffusion_preview": True},
+    )
     assert sl.status_code == 200
     assert len(sl.json()["image_base64_png"]) > 200
+
+    mesh_prev = client.get("/api/mri/mesh3d", params={"case_id": case_id, "mask_source": "dwi_adc_preview"})
+    assert mesh_prev.status_code == 200
+    assert len(mesh_prev.json()["brain_vertices"]) > 0
 
     interp = client.get(f"/api/cases/{case_id}/interpret")
     assert interp.status_code == 200
     assert "dwi" in interp.json()["modality_profiles"]
     assert interp.json()["diffusion_observation"]["concordant_hyper_dwi_hypo_adc_voxels"] >= 0
+    assert len(interp.json()["findings_summary"]) >= 1
     assert len(interp.json()["dataset_reference_comparison"]) >= 1
 
     # 4. Segmentation returns honest 503 when weights/GPU/Linux runtime unavailable

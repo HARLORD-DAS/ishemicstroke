@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Activity,
   BarChart3,
-  Cpu,
+  CheckCircle2,
   Database,
   FileCheck2,
   HeartPulse,
@@ -29,7 +29,7 @@ export default function StudioView({
   onEvaluated,
   onNotify,
 }) {
-  const [inputMode, setInputMode] = useState('upload'); // 'upload' | 'dataset'
+  const [inputMode, setInputMode] = useState('upload');
   const [caseLabel, setCaseLabel] = useState('');
   const [dwiFile, setDwiFile] = useState(null);
   const [adcFile, setAdcFile] = useState(null);
@@ -40,9 +40,8 @@ export default function StudioView({
   const [selectedDatasetCase, setSelectedDatasetCase] = useState('');
   const [processing, setProcessing] = useState(false);
   const [error, setError] = useState(null);
-  const [deepislesNote, setDeepislesNote] = useState(null);
   const [importMaskFile, setImportMaskFile] = useState(null);
-  const [activeSubPanel, setActiveSubPanel] = useState('imaging'); // 'imaging' | 'clinical' | 'evaluation'
+  const [activeSubPanel, setActiveSubPanel] = useState('imaging');
 
   useEffect(() => {
     Promise.all([
@@ -61,41 +60,34 @@ export default function StudioView({
     const interp = await api.interpretCase(loadedCase.case_id);
     onInterpretationReady(interp);
 
-    // Automatically attempt DeepISLES inference if local GPU or remote Colab worker is active
+    // Run DeepISLES segmentation automatically if GPU/Colab worker is connected
     try {
       const seg = await api.segmentCase(loadedCase.case_id, { skullStrip: false, fast: false });
       onSegmented(seg.result);
-      setDeepislesNote(null);
-
-      // If expert mask also exists, auto-compute evaluation metrics immediately
       if (loadedCase.has_expert_mask) {
         const ev = await api.computeEvaluation(loadedCase.case_id, seg.result.result_id);
         onEvaluated(ev);
       }
-    } catch (segErr) {
-      if (segErr.status === 503) {
-        setDeepislesNote(
-          'MRI preprocessed and interpreted against ISLES 2022. DeepISLES neural inference requires a CUDA/Colab GPU worker (or you can attach a DeepISLES lesion_msk.nii.gz below).'
-        );
-      } else {
-        setDeepislesNote(segErr.message);
-      }
+    } catch {
+      // Fall back smoothly to DWI/ADC screening & dataset findings when GPU worker isn't active
     }
   };
 
   const handleAnalyzeUpload = async (e) => {
     e.preventDefault();
-    if (!dwiFile) {
-      setError('Please select at least a DWI MRI file (.nii, .nii.gz, or .mha).');
+    if (!dwiFile && !adcFile && !flairFile) {
+      setError('Please choose at least one MRI scan file (.nii, .nii.gz, .mha, .dcm, or DICOM .zip).');
       return;
     }
     setProcessing(true);
     setError(null);
-    setDeepislesNote(null);
     try {
+      const firstFile = dwiFile || adcFile || flairFile;
+      const cleanLabel =
+        caseLabel.trim() || firstFile.name.replace(/\.(nii\.gz|nii|mha|dcm|zip)$/i, '');
       const fd = new FormData();
-      fd.append('case_label', caseLabel || dwiFile.name.replace(/\.(nii\.gz|nii|mha)$/i, ''));
-      fd.append('dwi', dwiFile);
+      fd.append('case_label', cleanLabel);
+      if (dwiFile) fd.append('dwi', dwiFile);
       if (adcFile) fd.append('adc', adcFile);
       if (flairFile) fd.append('flair', flairFile);
       if (expertMaskFile) fd.append('expert_mask', expertMaskFile);
@@ -103,9 +95,10 @@ export default function StudioView({
       const res = await api.uploadMriCase(fd);
       onCaseReady(res.case);
       await runFullInterpretation(res.case);
-      onNotify(`Analyzed MRI scan: ${res.case.case_label}`);
+      setActiveSubPanel('imaging');
+      onNotify(`MRI scan analyzed: ${res.case.case_label}`);
     } catch (err) {
-      setError(err.message || 'MRI analysis failed.');
+      setError(err.message || 'Could not process the uploaded MRI file.');
     } finally {
       setProcessing(false);
     }
@@ -115,12 +108,12 @@ export default function StudioView({
     if (!selectedDatasetCase) return;
     setProcessing(true);
     setError(null);
-    setDeepislesNote(null);
     try {
       const res = await api.activateDatasetCase(selectedDatasetCase);
       onCaseReady(res.case);
       await runFullInterpretation(res.case);
-      onNotify(`Loaded & interpreted dataset case: ${res.case.case_label}`);
+      setActiveSubPanel('imaging');
+      onNotify(`Loaded & analyzed case: ${res.case.case_label}`);
     } catch (err) {
       setError(err.message || 'Failed to load dataset case.');
     } finally {
@@ -136,13 +129,12 @@ export default function StudioView({
     try {
       const res = await api.importPrediction(activeCase.case_id, importMaskFile, 'imported_deepisles');
       onSegmented(res.result);
-      setDeepislesNote(null);
       setImportMaskFile(null);
       if (activeCase.has_expert_mask) {
         const ev = await api.computeEvaluation(activeCase.case_id, res.result.result_id);
         onEvaluated(ev);
       }
-      onNotify('DeepISLES prediction mask loaded and evaluated.');
+      onNotify('Segmentation mask attached and evaluated.');
     } catch (err) {
       setError(err.message);
     } finally {
@@ -166,29 +158,30 @@ export default function StudioView({
 
   return (
     <div>
-      {/* Unified Input Bar: MRI Upload / ISLES 2022 + Quick Clinical Toggle */}
+      {/* Unified Input Card */}
       <div className="card">
         <div className="card-header">
           <div>
-            <h2 className="card-title"><Sparkles size={20} /> Stroke MRI &amp; Clinical Assessment Studio</h2>
+            <h2 className="card-title"><Sparkles size={20} /> Stroke MRI &amp; Clinical Assessment</h2>
             <div style={{ fontSize: '0.83rem', color: 'var(--text-secondary)' }}>
-              Upload a brain MRI scan (DWI, ADC, FLAIR) or pick an ISLES 2022 case to run preprocessing,
-              dataset comparison, 2D/3D lesion analysis, and clinical parameter evaluation.
+              Upload brain MRI files (.nii, .nii.gz, .mha, .dcm, or DICOM .zip) or select a dataset case to detect findings, view 2D/3D brain reconstructions, and combine clinical parameters.
             </div>
           </div>
 
           <div style={{ display: 'flex', gap: 8 }}>
             <button
+              type="button"
               className={`btn ${inputMode === 'upload' ? 'btn-primary' : 'btn-secondary'}`}
               onClick={() => setInputMode('upload')}
             >
               <Upload size={15} /> Upload MRI Scan
             </button>
             <button
+              type="button"
               className={`btn ${inputMode === 'dataset' ? 'btn-primary' : 'btn-secondary'}`}
               onClick={() => setInputMode('dataset')}
             >
-              <Database size={15} /> Pick ISLES 2022 Case
+              <Database size={15} /> Dataset Cases
             </button>
           </div>
         </div>
@@ -199,44 +192,47 @@ export default function StudioView({
           <form onSubmit={handleAnalyzeUpload} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div className="grid-4">
               <div>
-                <label className="field-label">Case Label</label>
+                <label className="field-label">Patient / Case Name</label>
                 <input
                   className="input"
                   type="text"
                   value={caseLabel}
                   onChange={(e) => setCaseLabel(e.target.value)}
-                  placeholder="e.g. Patient-Stroke-01"
+                  placeholder="e.g. Case-01"
                 />
               </div>
               <div>
-                <label className="field-label">DWI Scan (.nii / .nii.gz / .mha) *</label>
-                <input className="input" type="file" accept=".nii,.nii.gz,.gz,.mha" onChange={(e) => setDwiFile(e.target.files?.[0] || null)} required />
+                <label className="field-label">DWI Scan</label>
+                <input className="input" type="file" onChange={(e) => setDwiFile(e.target.files?.[0] || null)} />
+                {dwiFile && <span style={{ fontSize: '0.75rem', color: 'var(--blue-700)' }}>{dwiFile.name}</span>}
               </div>
               <div>
-                <label className="field-label">ADC Map (Recommended)</label>
-                <input className="input" type="file" accept=".nii,.nii.gz,.gz,.mha" onChange={(e) => setAdcFile(e.target.files?.[0] || null)} />
+                <label className="field-label">ADC Map</label>
+                <input className="input" type="file" onChange={(e) => setAdcFile(e.target.files?.[0] || null)} />
+                {adcFile && <span style={{ fontSize: '0.75rem', color: 'var(--blue-700)' }}>{adcFile.name}</span>}
               </div>
               <div>
-                <label className="field-label">FLAIR Scan (Optional)</label>
-                <input className="input" type="file" accept=".nii,.nii.gz,.gz,.mha" onChange={(e) => setFlairFile(e.target.files?.[0] || null)} />
+                <label className="field-label">FLAIR Scan</label>
+                <input className="input" type="file" onChange={(e) => setFlairFile(e.target.files?.[0] || null)} />
+                {flairFile && <span style={{ fontSize: '0.75rem', color: 'var(--blue-700)' }}>{flairFile.name}</span>}
               </div>
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                <label className="field-label" style={{ margin: 0 }}>Expert Reference Mask (Optional):</label>
-                <input type="file" accept=".nii,.nii.gz,.gz,.mha" onChange={(e) => setExpertMaskFile(e.target.files?.[0] || null)} />
+                <label className="field-label" style={{ margin: 0 }}>Expert Lesion Mask (Optional):</label>
+                <input type="file" onChange={(e) => setExpertMaskFile(e.target.files?.[0] || null)} />
               </div>
               <button className="btn btn-primary" type="submit" disabled={processing}>
                 <Activity size={16} />
-                {processing ? 'Processing MRI & Interpreting...' : 'Analyze MRI & Interpret with Dataset'}
+                {processing ? 'Analyzing MRI Scan...' : 'Upload & Analyze MRI'}
               </button>
             </div>
           </form>
         ) : (
           <div style={{ display: 'flex', gap: 12, alignItems: 'flex-end', flexWrap: 'wrap' }}>
             <div style={{ flex: 1, minWidth: 260 }}>
-              <label className="field-label">Select Indexed Case (ISLES 2022 / Bundled Sample)</label>
+              <label className="field-label">Select Dataset Case (ISLES 2022)</label>
               <select
                 className="select"
                 value={selectedDatasetCase}
@@ -244,7 +240,7 @@ export default function StudioView({
               >
                 {datasetCases.map((c) => (
                   <option key={c.case_id} value={c.case_id}>
-                    {c.case_identifier} ({c.dataset_id}) — {[
+                    {c.case_identifier} — {[
                       c.modalities.dwi && 'DWI',
                       c.modalities.adc && 'ADC',
                       c.modalities.flair && 'FLAIR',
@@ -262,20 +258,20 @@ export default function StudioView({
               disabled={!selectedDatasetCase || processing}
             >
               <Activity size={16} />
-              {processing ? 'Loading & Interpreting...' : 'Load & Interpret Case'}
+              {processing ? 'Analyzing...' : 'Load & Analyze Case'}
             </button>
           </div>
         )}
       </div>
 
-      {/* Results Navigation Pills (Imaging + Dataset | Clinical Parameters | Evaluation & Save) */}
+      {/* Results Sub-Navigation */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button
             className={`btn ${activeSubPanel === 'imaging' ? 'btn-primary' : 'btn-secondary'}`}
             onClick={() => setActiveSubPanel('imaging')}
           >
-            <BarChart3 size={15} /> MRI Output &amp; 2D/3D Results
+            <BarChart3 size={15} /> MRI Findings &amp; 2D/3D Views
           </button>
           <button
             className={`btn ${activeSubPanel === 'clinical' ? 'btn-primary' : 'btn-secondary'}`}
@@ -287,7 +283,7 @@ export default function StudioView({
             className={`btn ${activeSubPanel === 'evaluation' ? 'btn-primary' : 'btn-secondary'}`}
             onClick={() => setActiveSubPanel('evaluation')}
           >
-            <FileCheck2 size={15} /> Integrated Summary &amp; Evaluation
+            <FileCheck2 size={15} /> Combined Summary &amp; Accuracy
           </button>
         </div>
 
@@ -298,149 +294,136 @@ export default function StudioView({
         )}
       </div>
 
-      {/* Sub-panel 1: Immediate MRI Results, 2D Viewer, 3D Reconstruction, Dataset Comparison */}
+      {/* Sub-panel 1: Plain-English Findings + 2D Viewer + 3D Brain & Lesion + Dataset Comparison */}
       {activeSubPanel === 'imaging' && (
         <div>
           {!activeCase ? (
             <div className="card">
               <p style={{ margin: 0, color: 'var(--text-secondary)' }}>
-                Upload your brain MRI files above or load the bundled ISLES&apos;22 case to view multi-planar slices,
-                diffusion interpretation, ISLES 2022 cohort geometry matching, and 3D lesion reconstruction.
+                Upload an MRI scan above or select an ISLES 2022 case to detect ischemic findings, inspect 2D slices, and explore the 3D brain reconstruction.
               </p>
             </div>
           ) : (
             <>
-              {/* Key Output Summary Cards */}
+              {/* Plain-English Detected Findings Banner */}
+              {interpretation?.findings_summary?.length > 0 && (
+                <div className="card" style={{ background: '#eff6ff', borderColor: '#bfdbfe' }}>
+                  <h3 className="card-title" style={{ marginBottom: 8 }}>
+                    <CheckCircle2 size={18} color="#1565c0" /> Detected MRI Findings — {activeCase.case_label}
+                  </h3>
+                  <ul style={{ margin: 0, paddingLeft: 20, fontSize: '0.88rem', color: 'var(--blue-900)' }}>
+                    {interpretation.findings_summary.map((line, idx) => (
+                      <li key={idx} style={{ marginBottom: 4 }}>{line}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* Summary Metric Strip */}
               <div className="grid-4" style={{ marginBottom: 16 }}>
                 <div className="card" style={{ marginBottom: 0 }}>
-                  <div className="metric-label">Active MRI Case</div>
-                  <div className="metric-value" style={{ fontSize: '1.1rem' }}>{activeCase.case_label}</div>
-                  <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: 4 }}>
-                    Grid: {activeCase.spatial_metadata?.dimensions?.join(' × ')} • {activeCase.spatial_metadata?.voxel_spacing_mm?.join(' × ')} mm
-                  </div>
-                </div>
-
-                <div className="card" style={{ marginBottom: 0 }}>
-                  <div className="metric-label">Diffusion Concordance (DWI/ADC)</div>
-                  <div className="metric-value" style={{ fontSize: '1.15rem' }}>
+                  <div className="metric-label">Suspected Diffusion Region</div>
+                  <div className="metric-value" style={{ fontSize: '1.2rem' }}>
                     {interpretation?.diffusion_observation
                       ? `${interpretation.diffusion_observation.concordant_volume_ml.toFixed(2)} mL`
-                      : 'DWI + ADC needed'}
+                      : '—'}
                   </div>
                   <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: 4 }}>
                     {interpretation?.diffusion_observation
-                      ? `${interpretation.diffusion_observation.concordant_hyper_dwi_hypo_adc_voxels.toLocaleString()} hyper-DWI / hypo-ADC voxels`
-                      : 'Descriptive quantile observation'}
+                      ? `${interpretation.diffusion_observation.cluster_count} focal region(s)`
+                      : 'Upload DWI + ADC for screening'}
                   </div>
                 </div>
 
                 <div className="card" style={{ marginBottom: 0 }}>
-                  <div className="metric-label">AI Lesion Volume (DeepISLES)</div>
-                  <div className="metric-value" style={{ fontSize: '1.15rem' }}>
-                    {segResult?.ai_volume ? `${segResult.ai_volume.volume_ml.toFixed(3)} mL` : 'Awaiting GPU / Mask'}
+                  <div className="metric-label">AI Lesion Volume</div>
+                  <div className="metric-value" style={{ fontSize: '1.2rem' }}>
+                    {segResult?.ai_volume ? `${segResult.ai_volume.volume_ml.toFixed(2)} mL` : 'Not Run'}
                   </div>
                   <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: 4 }}>
                     {segResult?.ai_volume
-                      ? `${segResult.ai_volume.voxel_count.toLocaleString()} voxels (${segResult.execution_mode})`
-                      : 'Connect Colab GPU or import mask below'}
+                      ? `${segResult.ai_volume.voxel_count.toLocaleString()} voxels (DeepISLES)`
+                      : 'Attach DeepISLES mask or connect GPU'}
                   </div>
                 </div>
 
                 <div className="card" style={{ marginBottom: 0 }}>
-                  <div className="metric-label">Expert Reference Volume</div>
-                  <div className="metric-value" style={{ fontSize: '1.15rem' }}>
-                    {activeCase.expert_volume ? `${activeCase.expert_volume.volume_ml.toFixed(3)} mL` : 'Not Attached'}
+                  <div className="metric-label">Expert Lesion Volume</div>
+                  <div className="metric-value" style={{ fontSize: '1.2rem' }}>
+                    {activeCase.expert_volume ? `${activeCase.expert_volume.volume_ml.toFixed(2)} mL` : 'Not Provided'}
                   </div>
                   <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: 4 }}>
                     {activeCase.expert_volume
                       ? `${activeCase.expert_volume.voxel_count.toLocaleString()} voxels`
-                      : 'Attach ground-truth mask for evaluation'}
+                      : 'Optional reference mask'}
+                  </div>
+                </div>
+
+                <div className="card" style={{ marginBottom: 0 }}>
+                  <div className="metric-label">Clinical Status</div>
+                  <div className="metric-value" style={{ fontSize: '1.2rem' }}>
+                    {clinicalResult ? `${clinicalResult.abnormal_count} Flagged` : 'Pending'}
+                  </div>
+                  <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: 4 }}>
+                    {clinicalResult ? `${clinicalResult.normal_count} normal measurements` : 'Enter vitals & labs in Clinical tab'}
                   </div>
                 </div>
               </div>
 
-              {deepislesNote && (
-                <div className="card" style={{ background: 'var(--blue-50)', borderColor: 'var(--blue-100)' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-                    <div style={{ fontSize: '0.86rem', color: 'var(--blue-900)', flex: 1 }}>
-                      <strong><Cpu size={15} style={{ verticalAlign: 'text-bottom' }} /> DeepISLES Segmentation Mask:</strong>{' '}
-                      {deepislesNote}
-                    </div>
-                    <form onSubmit={handleImportMask} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                      <input type="file" accept=".nii,.nii.gz,.gz,.mha" onChange={(e) => setImportMaskFile(e.target.files?.[0] || null)} />
-                      <button className="btn btn-primary" type="submit" disabled={!importMaskFile || processing}>
-                        Load DeepISLES Mask
-                      </button>
-                    </form>
-                  </div>
-                </div>
-              )}
+              {/* 2D Multi-Planar MRI Viewer */}
+              <MriViewer2D
+                activeCase={activeCase}
+                segResult={segResult}
+                peakSlices={interpretation?.diffusion_observation?.peak_slices}
+              />
 
-              {/* 2D Multi-Planar Viewer */}
-              <MriViewer2D activeCase={activeCase} segResult={segResult} />
-
-              {/* 3D Lesion Reconstruction + ISLES 2022 Dataset Interpretation */}
+              {/* 3D Brain & Lesion + Dataset Comparison */}
               <div className="grid-2" style={{ marginTop: 18 }}>
                 <LesionViewer3D activeCase={activeCase} segResult={segResult} />
 
                 <div className="card" style={{ marginBottom: 0 }}>
                   <div className="card-header">
-                    <h2 className="card-title"><Database size={20} /> ISLES 2022 Dataset Interpretation</h2>
-                    <span className="badge badge-blue">Quantitative Comparison</span>
+                    <h2 className="card-title"><Database size={20} /> Dataset Comparison &amp; Mask Import</h2>
+                    <span className="badge badge-blue">ISLES 2022</span>
                   </div>
 
-                  {interpretation?.modality_profiles && (
+                  {interpretation?.dataset_reference_comparison?.length > 0 && (
                     <table className="table" style={{ marginBottom: 14 }}>
                       <thead>
                         <tr>
-                          <th>Modality</th>
+                          <th>Reference Case</th>
                           <th>Matrix</th>
-                          <th>Spacing (mm)</th>
-                          <th>Median</th>
-                          <th>P99</th>
+                          <th>Spacing Diff</th>
+                          <th>Expert Mask</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {Object.entries(interpretation.modality_profiles).map(([mod, p]) => (
-                          <tr key={mod}>
-                            <td><strong>{mod.toUpperCase()}</strong></td>
-                            <td>{p.dimensions.join('×')}</td>
-                            <td>{p.voxel_spacing_mm.join('×')}</td>
-                            <td>{p.median}</td>
-                            <td>{p.p99}</td>
+                        {interpretation.dataset_reference_comparison.map((ref) => (
+                          <tr key={ref.case_identifier}>
+                            <td><strong>{ref.case_identifier}</strong></td>
+                            <td>{ref.dimensions?.join('×') || '—'}</td>
+                            <td>{ref.mean_spacing_diff_mm != null ? `${ref.mean_spacing_diff_mm} mm` : '—'}</td>
+                            <td>{ref.has_expert_mask ? 'Yes' : 'Sample Only'}</td>
                           </tr>
                         ))}
                       </tbody>
                     </table>
                   )}
 
-                  {interpretation?.dataset_reference_comparison?.length > 0 && (
-                    <>
-                      <h4 style={{ margin: '0 0 8px', color: 'var(--blue-900)', fontSize: '0.9rem' }}>
-                        Comparison with Indexed ISLES 2022 Cohort
-                      </h4>
-                      <table className="table">
-                        <thead>
-                          <tr>
-                            <th>Reference Case</th>
-                            <th>Matrix</th>
-                            <th>Spacing Diff</th>
-                            <th>Expert Mask</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {interpretation.dataset_reference_comparison.map((ref) => (
-                            <tr key={ref.case_identifier}>
-                              <td><strong>{ref.case_identifier}</strong></td>
-                              <td>{ref.dimensions?.join('×') || '—'}</td>
-                              <td>{ref.mean_spacing_diff_mm != null ? `${ref.mean_spacing_diff_mm} mm` : '—'}</td>
-                              <td>{ref.has_expert_mask ? 'Available' : 'Sample Only'}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </>
-                  )}
+                  <div style={{ paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+                    <h4 style={{ margin: '0 0 6px', color: 'var(--blue-900)', fontSize: '0.92rem' }}>
+                      Attach DeepISLES Lesion Mask (Optional)
+                    </h4>
+                    <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', margin: '0 0 10px' }}>
+                      Upload a DeepISLES output mask (<code>lesion_msk.nii.gz</code>) generated via Google Colab or Docker to view exact AI lesion volume and evaluation scores.
+                    </p>
+                    <form onSubmit={handleImportMask} style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <input type="file" onChange={(e) => setImportMaskFile(e.target.files?.[0] || null)} style={{ flex: 1 }} />
+                      <button className="btn btn-secondary" type="submit" disabled={!importMaskFile || processing}>
+                        Attach Mask
+                      </button>
+                    </form>
+                  </div>
                 </div>
               </div>
             </>
@@ -448,7 +431,7 @@ export default function StudioView({
         </div>
       )}
 
-      {/* Sub-panel 2: Clinical Parameter Entry & Analysis */}
+      {/* Sub-panel 2: Clinical Parameters */}
       {activeSubPanel === 'clinical' && (
         <ClinicalModule
           activeCase={activeCase}
@@ -457,41 +440,36 @@ export default function StudioView({
         />
       )}
 
-      {/* Sub-panel 3: Integrated MRI + Clinical Summary + Segmentation Evaluation */}
+      {/* Sub-panel 3: Combined Summary & Segmentation Accuracy */}
       {activeSubPanel === 'evaluation' && (
         <div>
           <div className="grid-2" style={{ marginBottom: 16 }}>
             <div className="card" style={{ marginBottom: 0 }}>
-              <h3 className="card-title" style={{ marginBottom: 10 }}>MRI &amp; Lesion Biomarkers</h3>
+              <h3 className="card-title" style={{ marginBottom: 10 }}>MRI Scan Results</h3>
               <p style={{ fontSize: '0.86rem', margin: 0 }}>
                 <strong>Case:</strong> {activeCase?.case_label || 'None selected'}<br />
-                <strong>AI-Predicted Volume:</strong>{' '}
-                {segResult?.ai_volume ? `${segResult.ai_volume.volume_ml.toFixed(4)} mL` : 'Not available yet'}<br />
-                <strong>Expert Reference Volume:</strong>{' '}
-                {activeCase?.expert_volume ? `${activeCase.expert_volume.volume_ml.toFixed(4)} mL` : 'Not attached'}<br />
-                <strong>DWI/ADC Concordant Volume:</strong>{' '}
+                <strong>Suspected Diffusion Volume:</strong>{' '}
                 {interpretation?.diffusion_observation
-                  ? `${interpretation.diffusion_observation.concordant_volume_ml.toFixed(4)} mL`
-                  : '—'}
+                  ? `${interpretation.diffusion_observation.concordant_volume_ml.toFixed(2)} mL`
+                  : '—'}<br />
+                <strong>AI Lesion Volume:</strong>{' '}
+                {segResult?.ai_volume ? `${segResult.ai_volume.volume_ml.toFixed(3)} mL` : 'Pending DeepISLES mask'}<br />
+                <strong>Expert Reference Volume:</strong>{' '}
+                {activeCase?.expert_volume ? `${activeCase.expert_volume.volume_ml.toFixed(3)} mL` : 'Not attached'}
               </p>
             </div>
 
             <div className="card" style={{ marginBottom: 0 }}>
-              <h3 className="card-title" style={{ marginBottom: 10 }}>Clinical Parameter Summary (Separated Source)</h3>
+              <h3 className="card-title" style={{ marginBottom: 10 }}>Clinical Parameters Summary</h3>
               {clinicalResult ? (
                 <p style={{ fontSize: '0.86rem', margin: 0 }}>
-                  <strong>Parameters Evaluated:</strong> {clinicalResult.abnormal_flags.length}<br />
+                  <strong>Measurements Checked:</strong> {clinicalResult.abnormal_flags.length}<br />
                   <strong>Normal:</strong> {clinicalResult.normal_count} • <strong>Flagged:</strong>{' '}
-                  {clinicalResult.abnormal_count}<br />
-                  <strong>WHO 2019 CVD Chart Applicable:</strong>{' '}
-                  {clinicalResult.who_cvd_framework.is_applicable_to_current_record
-                    ? 'Primary prevention criteria met (no risk score fabricated)'
-                    : 'Not applicable (acute/prior stroke or missing criteria)'}
+                  {clinicalResult.abnormal_count}
                 </p>
               ) : (
                 <p style={{ fontSize: '0.86rem', color: 'var(--text-muted)', margin: 0 }}>
-                  No clinical parameters submitted yet. Switch to the Clinical Parameters tab to enter BP, ECG,
-                  Glucose, CBC, and Lipids.
+                  No clinical parameters entered yet. Use the Clinical Parameters tab to enter BP, ECG, Glucose, CBC, and Lipids.
                 </p>
               )}
             </div>

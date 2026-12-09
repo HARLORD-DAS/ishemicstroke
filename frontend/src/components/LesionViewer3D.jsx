@@ -11,18 +11,15 @@ export default function LesionViewer3D({ activeCase, segResult }) {
 
   const hasExpert = Boolean(activeCase?.has_expert_mask);
   const hasAi = Boolean(segResult?.result_id);
-  const [maskSource, setMaskSource] = useState(hasAi ? 'ai_predicted' : 'expert_annotated');
+  const defaultSource = hasAi ? 'ai_predicted' : hasExpert ? 'expert_annotated' : 'dwi_adc_preview';
+  const [maskSource, setMaskSource] = useState(defaultSource);
   const [meshData, setMeshData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
 
   useEffect(() => {
-    if (maskSource === 'ai_predicted' && !hasAi && hasExpert) {
-      setMaskSource('expert_annotated');
-    } else if (maskSource === 'expert_annotated' && !hasExpert && hasAi) {
-      setMaskSource('ai_predicted');
-    }
-  }, [activeCase?.case_id, segResult?.result_id, hasAi, hasExpert, maskSource]);
+    setMaskSource(hasAi ? 'ai_predicted' : hasExpert ? 'expert_annotated' : 'dwi_adc_preview');
+  }, [activeCase?.case_id, segResult?.result_id, hasAi, hasExpert]);
 
   useEffect(() => {
     if (!activeCase) return;
@@ -34,7 +31,7 @@ export default function LesionViewer3D({ activeCase, segResult }) {
     api
       .get3DMesh(activeCase.case_id, maskSource, segResult?.result_id)
       .then((data) => setMeshData(data))
-      .catch((err) => setError(err.message || 'Failed to reconstruct 3D lesion mesh.'))
+      .catch((err) => setError(err.message || 'Unable to generate 3D reconstruction for this scan.'))
       .finally(() => setLoading(false));
   }, [activeCase?.case_id, maskSource, segResult?.result_id, hasExpert, hasAi]);
 
@@ -44,13 +41,13 @@ export default function LesionViewer3D({ activeCase, segResult }) {
 
     el.innerHTML = '';
     const width = el.clientWidth || 720;
-    const height = 420;
+    const height = 400;
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x07111f);
 
     const camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 2000);
-    camera.position.set(85, 65, 95);
+    camera.position.set(120, 90, 130);
     cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -63,46 +60,65 @@ export default function LesionViewer3D({ activeCase, segResult }) {
     controls.dampingFactor = 0.08;
     controlsRef.current = controls;
 
-    // Scientific grid & axes reference in physical mm
-    const grid = new THREE.GridHelper(160, 16, 0x1e40af, 0x1e293b);
-    grid.position.y = -45;
-    scene.add(grid);
-
-    const axes = new THREE.AxesHelper(35);
-    scene.add(axes);
-
-    // Three-point clinical lighting
-    scene.add(new THREE.AmbientLight(0xdbeafe, 0.65));
+    scene.add(new THREE.AmbientLight(0xdbeafe, 0.7));
     const keyLight = new THREE.DirectionalLight(0xffffff, 1.1);
-    keyLight.position.set(100, 120, 80);
+    keyLight.position.set(120, 140, 100);
     scene.add(keyLight);
     const fillLight = new THREE.DirectionalLight(0x93c5fd, 0.55);
-    fillLight.position.set(-80, -60, -90);
+    fillLight.position.set(-100, -70, -100);
     scene.add(fillLight);
 
+    const group = new THREE.Group();
+
+    // Outer patient brain envelope (translucent blue) when available
+    if (meshData.brain_vertices?.length > 0 && meshData.brain_faces?.length > 0) {
+      const bGeom = new THREE.BufferGeometry();
+      bGeom.setAttribute('position', new THREE.Float32BufferAttribute(meshData.brain_vertices, 3));
+      bGeom.setAttribute('normal', new THREE.Float32BufferAttribute(meshData.brain_normals, 3));
+      bGeom.setIndex(meshData.brain_faces);
+      const bMat = new THREE.MeshPhysicalMaterial({
+        color: 0x60a5fa,
+        transparent: true,
+        opacity: 0.16,
+        roughness: 0.5,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      group.add(new THREE.Mesh(bGeom, bMat));
+    }
+
+    // Highlighted lesion / suspected diffusion-restricted region
     if (meshData.vertex_count > 0 && meshData.face_count > 0) {
       const geom = new THREE.BufferGeometry();
       geom.setAttribute('position', new THREE.Float32BufferAttribute(meshData.vertices, 3));
       geom.setAttribute('normal', new THREE.Float32BufferAttribute(meshData.normals, 3));
       geom.setIndex(meshData.faces);
 
+      const lesionColor =
+        maskSource === 'ai_predicted'
+          ? 0xef4444
+          : maskSource === 'expert_annotated'
+          ? 0x10b981
+          : 0xf59e0b;
+
       const mat = new THREE.MeshPhysicalMaterial({
-        color: maskSource === 'ai_predicted' ? 0xef4444 : 0x10b981,
-        roughness: 0.35,
+        color: lesionColor,
+        roughness: 0.32,
         metalness: 0.05,
         clearcoat: 0.25,
         side: THREE.DoubleSide,
       });
-      const lesionMesh = new THREE.Mesh(geom, mat);
-      scene.add(lesionMesh);
-
-      // Fit camera distance to lesion bounding radius
-      geom.computeBoundingSphere();
-      const r = geom.boundingSphere ? Math.max(geom.boundingSphere.radius, 18) : 45;
-      camera.position.set(r * 2.2, r * 1.6, r * 2.2);
-      controls.target.set(0, 0, 0);
-      controls.update();
+      group.add(new THREE.Mesh(geom, mat));
     }
+
+    scene.add(group);
+
+    const box = new THREE.Box3().setFromObject(group);
+    const sphere = box.getBoundingSphere(new THREE.Sphere());
+    const radius = Math.max(sphere.radius || 50, 25);
+    camera.position.set(radius * 1.9, radius * 1.2, radius * 1.9);
+    controls.target.set(0, 0, 0);
+    controls.update();
 
     let animId = 0;
     const animate = () => {
@@ -131,63 +147,67 @@ export default function LesionViewer3D({ activeCase, segResult }) {
 
   const handleResetView = () => {
     if (cameraRef.current && controlsRef.current) {
-      cameraRef.current.position.set(85, 65, 95);
+      cameraRef.current.position.set(140, 100, 140);
       controlsRef.current.target.set(0, 0, 0);
       controlsRef.current.update();
     }
   };
 
-  if (!activeCase || (!hasExpert && !hasAi)) {
-    return (
-      <div className="card">
-        <h2 className="card-title"><Box size={20} /> 3D Lesion Reconstruction (Three.js)</h2>
-        <p style={{ color: 'var(--text-secondary)' }}>
-          A segmentation mask (AI-predicted via DeepISLES or Expert-annotated from ISLES 2022 / upload) is
-          required to generate a patient-specific 3D Marching Cubes lesion surface mesh. Cerebra never
-          displays decorative placeholder brain models as lesion reconstructions.
-        </p>
-      </div>
-    );
-  }
+  if (!activeCase) return null;
+
+  const sourceTitle =
+    maskSource === 'ai_predicted'
+      ? 'AI-Detected Lesion (DeepISLES)'
+      : maskSource === 'expert_annotated'
+      ? 'Expert Reference Lesion'
+      : '3D Brain & Highlighted Diffusion Region';
 
   return (
-    <div className="card">
+    <div className="card" style={{ marginBottom: 0 }}>
       <div className="card-header">
         <div>
-          <h2 className="card-title"><Box size={20} /> 3D Lesion Surface Reconstruction (Three.js)</h2>
+          <h2 className="card-title"><Box size={20} /> 3D Brain &amp; Lesion View</h2>
           <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
-            True Marching Cubes isosurface extracted from binary NIfTI mask in physical mm space
+            {sourceTitle} • Drag to rotate, scroll to zoom
           </div>
         </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          {hasAi && (
+            <button
+              className={`btn ${maskSource === 'ai_predicted' ? 'btn-primary' : 'btn-secondary'}`}
+              onClick={() => setMaskSource('ai_predicted')}
+            >
+              AI Lesion
+            </button>
+          )}
+          {hasExpert && (
+            <button
+              className={`btn ${maskSource === 'expert_annotated' ? 'btn-primary' : 'btn-secondary'}`}
+              onClick={() => setMaskSource('expert_annotated')}
+            >
+              Expert Mask
+            </button>
+          )}
           <button
-            className={`btn ${maskSource === 'ai_predicted' ? 'btn-primary' : 'btn-secondary'}`}
-            disabled={!hasAi}
-            onClick={() => setMaskSource('ai_predicted')}
+            className={`btn ${maskSource === 'dwi_adc_preview' ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={() => setMaskSource('dwi_adc_preview')}
           >
-            AI-Predicted Mask
-          </button>
-          <button
-            className={`btn ${maskSource === 'expert_annotated' ? 'btn-primary' : 'btn-secondary'}`}
-            disabled={!hasExpert}
-            onClick={() => setMaskSource('expert_annotated')}
-          >
-            Expert-Annotated Mask
+            DWI/ADC Region
           </button>
           <button className="btn btn-secondary" onClick={handleResetView}>
-            <RotateCcw size={15} /> Reset View
+            <RotateCcw size={15} /> Reset
           </button>
         </div>
       </div>
 
       {error && <div className="alert-box alert-error">{error}</div>}
-      {loading && <div className="alert-box alert-info">Reconstructing 3D lesion geometry...</div>}
+      {loading && <div className="alert-box alert-info">Building 3D brain &amp; lesion surface...</div>}
 
       <div
         ref={containerRef}
         style={{
           width: '100%',
-          height: 420,
+          height: 400,
           borderRadius: 10,
           overflow: 'hidden',
           border: '1px solid #1e293b',
@@ -196,37 +216,28 @@ export default function LesionViewer3D({ activeCase, segResult }) {
       />
 
       {meshData && (
-        <div className="grid-4" style={{ marginTop: 14 }}>
+        <div className="grid-3" style={{ marginTop: 12 }}>
           <div className="metric-box">
-            <div className="metric-label">Lesion Volume</div>
-            <div className="metric-value">{meshData.volume.volume_ml.toFixed(3)} mL</div>
+            <div className="metric-label">Highlighted Volume</div>
+            <div className="metric-value" style={{ fontSize: '1.2rem' }}>{meshData.volume.volume_ml.toFixed(2)} mL</div>
             <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
               {meshData.volume.volume_mm3.toLocaleString()} mm³
             </div>
           </div>
           <div className="metric-box">
-            <div className="metric-label">Segmented Voxels</div>
-            <div className="metric-value">{meshData.volume.voxel_count.toLocaleString()}</div>
+            <div className="metric-label">Affected Regions</div>
+            <div className="metric-value" style={{ fontSize: '1.2rem' }}>{meshData.volume.lesion_component_count}</div>
             <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
-              Components: {meshData.volume.lesion_component_count}
+              {meshData.volume.voxel_count.toLocaleString()} voxels
             </div>
           </div>
           <div className="metric-box">
-            <div className="metric-label">Voxel Spacing</div>
-            <div className="metric-value" style={{ fontSize: '1.1rem' }}>
+            <div className="metric-label">Voxel Resolution</div>
+            <div className="metric-value" style={{ fontSize: '1.05rem' }}>
               {meshData.volume.voxel_spacing_mm.join(' × ')} mm
             </div>
             <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
-              {meshData.volume.voxel_volume_mm3} mm³/voxel
-            </div>
-          </div>
-          <div className="metric-box">
-            <div className="metric-label">3D Mesh Topology</div>
-            <div className="metric-value" style={{ fontSize: '1.1rem' }}>
-              {meshData.vertex_count.toLocaleString()} verts
-            </div>
-            <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
-              {meshData.face_count.toLocaleString()} triangles ({meshData.mask_source})
+              {maskSource === 'dwi_adc_preview' ? 'Diffusion Screening' : maskSource === 'ai_predicted' ? 'AI Segmentation' : 'Expert Annotation'}
             </div>
           </div>
         </div>

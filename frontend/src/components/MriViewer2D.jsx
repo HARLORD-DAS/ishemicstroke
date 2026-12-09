@@ -4,7 +4,19 @@ import { api } from '../services/api';
 
 const PLANES = ['axial', 'coronal', 'sagittal'];
 
-function SlicePanel({ caseId, modality, plane, resultId, showExpert, showAi, opacity, hasExpert, hasAi }) {
+function SlicePanel({
+  caseId,
+  modality,
+  plane,
+  resultId,
+  initialSlice,
+  showExpert,
+  showAi,
+  showDiffusionPreview,
+  opacity,
+  hasExpert,
+  hasAi,
+}) {
   const [sliceIdx, setSliceIdx] = useState(0);
   const [maxIdx, setMaxIdx] = useState(0);
   const [imgB64, setImgB64] = useState('');
@@ -14,12 +26,14 @@ function SlicePanel({ caseId, modality, plane, resultId, showExpert, showAi, opa
   const [dragStart, setDragStart] = useState(null);
   const [initialized, setInitialized] = useState(false);
 
-  // Reset to middle slice when case or modality changes
   useEffect(() => {
     setInitialized(false);
     setZoom(1);
     setPan({ x: 0, y: 0 });
-  }, [caseId, modality, plane]);
+    if (typeof initialSlice === 'number' && initialSlice >= 0) {
+      setSliceIdx(initialSlice);
+    }
+  }, [caseId, modality, plane, initialSlice]);
 
   useEffect(() => {
     if (!caseId) return;
@@ -33,6 +47,7 @@ function SlicePanel({ caseId, modality, plane, resultId, showExpert, showAi, opa
         result_id: resultId || '',
         show_expert: showExpert && hasExpert,
         show_ai: showAi && hasAi,
+        show_diffusion_preview: showDiffusionPreview,
         overlay_opacity: opacity,
       })
       .then((res) => {
@@ -42,18 +57,34 @@ function SlicePanel({ caseId, modality, plane, resultId, showExpert, showAi, opa
         setMeta(res);
         if (!initialized && res.max_slice_index > 0) {
           setInitialized(true);
-          setSliceIdx(Math.floor(res.max_slice_index / 2));
+          if (typeof initialSlice === 'number' && initialSlice <= res.max_slice_index) {
+            setSliceIdx(initialSlice);
+          } else {
+            setSliceIdx(Math.floor(res.max_slice_index / 2));
+          }
         }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
-  }, [caseId, modality, plane, sliceIdx, resultId, showExpert, showAi, opacity, hasExpert, hasAi, initialized]);
+  }, [
+    caseId,
+    modality,
+    plane,
+    sliceIdx,
+    resultId,
+    showExpert,
+    showAi,
+    showDiffusionPreview,
+    opacity,
+    hasExpert,
+    hasAi,
+    initialized,
+    initialSlice,
+  ]);
 
-  const handleMouseDown = (e) => {
-    setDragStart({ x: e.clientX - pan.x, y: e.clientY - pan.y });
-  };
+  const handleMouseDown = (e) => setDragStart({ x: e.clientX - pan.x, y: e.clientY - pan.y });
   const handleMouseMove = (e) => {
     if (!dragStart) return;
     setPan({ x: e.clientX - dragStart.x, y: e.clientY - dragStart.y });
@@ -73,15 +104,7 @@ function SlicePanel({ caseId, modality, plane, resultId, showExpert, showAi, opa
           <button className="btn btn-secondary" style={{ padding: '4px 8px' }} onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.25).toFixed(2)))} title="Zoom Out">
             <ZoomOut size={14} />
           </button>
-          <button
-            className="btn btn-secondary"
-            style={{ padding: '4px 8px' }}
-            onClick={() => {
-              setZoom(1);
-              setPan({ x: 0, y: 0 });
-            }}
-            title="Reset Pan & Zoom"
-          >
+          <button className="btn btn-secondary" style={{ padding: '4px 8px' }} onClick={() => { setZoom(1); setPan({ x: 0, y: 0 }); }} title="Reset">
             <RotateCcw size={14} />
           </button>
         </div>
@@ -128,11 +151,14 @@ function SlicePanel({ caseId, modality, plane, resultId, showExpert, showAi, opa
         />
         {meta && (
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
-            {hasExpert && showExpert && (
-              <span className="badge badge-green">Expert px: {meta.expert_mask_pixels_on_slice}</span>
+            {showDiffusionPreview && meta.diffusion_preview_pixels_on_slice > 0 && (
+              <span className="badge badge-amber">Highlighted region: {meta.diffusion_preview_pixels_on_slice} px</span>
             )}
-            {hasAi && showAi && (
-              <span className="badge badge-red">AI px: {meta.ai_mask_pixels_on_slice}</span>
+            {hasExpert && showExpert && meta.expert_mask_pixels_on_slice > 0 && (
+              <span className="badge badge-green">Expert: {meta.expert_mask_pixels_on_slice} px</span>
+            )}
+            {hasAi && showAi && meta.ai_mask_pixels_on_slice > 0 && (
+              <span className="badge badge-red">AI Lesion: {meta.ai_mask_pixels_on_slice} px</span>
             )}
           </div>
         )}
@@ -141,7 +167,7 @@ function SlicePanel({ caseId, modality, plane, resultId, showExpert, showAi, opa
   );
 }
 
-export default function MriViewer2D({ activeCase, segResult }) {
+export default function MriViewer2D({ activeCase, segResult, peakSlices }) {
   const availableModalities = [
     activeCase?.has_dwi ? 'dwi' : null,
     activeCase?.has_adc ? 'adc' : null,
@@ -151,7 +177,8 @@ export default function MriViewer2D({ activeCase, segResult }) {
   const [modality, setModality] = useState(availableModalities[0] || 'dwi');
   const [showExpert, setShowExpert] = useState(true);
   const [showAi, setShowAi] = useState(true);
-  const [opacity, setOpacity] = useState(0.45);
+  const [showDiffusionPreview, setShowDiffusionPreview] = useState(true);
+  const [opacity, setOpacity] = useState(0.5);
 
   useEffect(() => {
     if (availableModalities.length > 0 && !availableModalities.includes(modality)) {
@@ -162,90 +189,100 @@ export default function MriViewer2D({ activeCase, segResult }) {
   if (!activeCase) {
     return (
       <div className="card">
-        <h2 className="card-title"><Eye size={20} /> 2D Multi-Planar MRI Viewer</h2>
-        <p style={{ color: 'var(--text-secondary)' }}>
-          Select an ISLES 2022 case or upload DWI/ADC/FLAIR MRI volumes first to inspect Axial, Coronal, and Sagittal slices.
-        </p>
+        <h2 className="card-title"><Eye size={20} /> 2D MRI Slice Viewer</h2>
+        <p style={{ color: 'var(--text-secondary)' }}>Upload or load an MRI scan to inspect Axial, Coronal, and Sagittal views.</p>
       </div>
     );
   }
 
   return (
-    <div>
-      <div className="card">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title"><Layers size={20} /> Interactive 2D MRI Slice Viewer</h2>
-            <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: 2 }}>
-              Case: <strong>{activeCase.case_label}</strong> • Canonical RAS Space • Spacing:{' '}
-              {activeCase.spatial_metadata?.voxel_spacing_mm?.join(' × ')} mm
-            </div>
+    <div className="card">
+      <div className="card-header">
+        <div>
+          <h2 className="card-title"><Layers size={20} /> Interactive 2D MRI Viewer</h2>
+          <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+            {activeCase.case_label} • Voxel Size: {activeCase.spatial_metadata?.voxel_spacing_mm?.join(' × ')} mm
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 6 }}>
+            {availableModalities.map((m) => (
+              <button
+                key={m}
+                className={`btn ${modality === m ? 'btn-primary' : 'btn-secondary'}`}
+                onClick={() => setModality(m)}
+              >
+                {m.toUpperCase()}
+              </button>
+            ))}
           </div>
 
-          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', gap: 6 }}>
-              {availableModalities.map((m) => (
-                <button
-                  key={m}
-                  className={`btn ${modality === m ? 'btn-primary' : 'btn-secondary'}`}
-                  onClick={() => setModality(m)}
-                >
-                  {m.toUpperCase()}
-                </button>
-              ))}
-            </div>
+          {activeCase.has_dwi && (
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.83rem' }}>
+              <input
+                type="checkbox"
+                checked={showDiffusionPreview}
+                onChange={(e) => setShowDiffusionPreview(e.target.checked)}
+              />
+              <span className="badge badge-amber">Suspected Region</span>
+            </label>
+          )}
 
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.84rem' }}>
+          {activeCase.has_expert_mask && (
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.83rem' }}>
               <input
                 type="checkbox"
                 checked={showExpert}
-                disabled={!activeCase.has_expert_mask}
                 onChange={(e) => setShowExpert(e.target.checked)}
               />
               <span className="badge badge-green">Expert Mask</span>
             </label>
+          )}
 
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.84rem' }}>
+          {segResult && (
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: '0.83rem' }}>
               <input
                 type="checkbox"
                 checked={showAi}
-                disabled={!segResult}
                 onChange={(e) => setShowAi(e.target.checked)}
               />
-              <span className="badge badge-red">AI-Predicted Mask</span>
+              <span className="badge badge-red">AI Lesion Mask</span>
             </label>
+          )}
 
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.82rem' }}>
-              <span>Overlay:</span>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={opacity}
-                onChange={(e) => setOpacity(Number(e.target.value))}
-                style={{ width: 90 }}
-              />
-            </div>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.82rem' }}>
+            <span>Opacity:</span>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={opacity}
+              onChange={(e) => setOpacity(Number(e.target.value))}
+              style={{ width: 80 }}
+            />
           </div>
         </div>
+      </div>
 
-        <div className="grid-3">
-          {PLANES.map((plane) => (
-            <SlicePanel
-              key={plane}
-              caseId={activeCase.case_id}
-              modality={modality}
-              plane={plane}
-              resultId={segResult?.result_id}
-              showExpert={showExpert}
-              showAi={showAi}
-              opacity={opacity}
-              hasExpert={Boolean(activeCase.has_expert_mask)}
-              hasAi={Boolean(segResult)}
-            />
-          ))}
-        </div>
+      <div className="grid-3">
+        {PLANES.map((plane) => (
+          <SlicePanel
+            key={plane}
+            caseId={activeCase.case_id}
+            modality={modality}
+            plane={plane}
+            resultId={segResult?.result_id}
+            initialSlice={peakSlices?.[plane]}
+            showExpert={showExpert}
+            showAi={showAi}
+            showDiffusionPreview={showDiffusionPreview}
+            opacity={opacity}
+            hasExpert={Boolean(activeCase.has_expert_mask)}
+            hasAi={Boolean(segResult)}
+          />
+        ))}
       </div>
     </div>
   );
