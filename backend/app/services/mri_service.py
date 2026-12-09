@@ -361,3 +361,117 @@ def build_3d_lesion_mesh(
         },
         volume=vol_metrics,
     )
+
+
+def compute_mri_dataset_interpretation(
+    case_id: str,
+    case_label: str,
+    dwi_path: Optional[Path],
+    adc_path: Optional[Path],
+    flair_path: Optional[Path],
+    expert_mask_path: Optional[Path],
+    indexed_reference_cases: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Compute real quantitative MRI descriptors and compare geometry against ISLES 2022 reference cases.
+
+    Does NOT synthesize or fabricate lesion segmentation masks.
+    """
+    modality_profiles: Dict[str, Any] = {}
+    ref_shape: Optional[List[int]] = None
+    ref_spacing: Optional[List[float]] = None
+
+    for mod_name, mod_path in (("dwi", dwi_path), ("adc", adc_path), ("flair", flair_path)):
+        if not mod_path or not mod_path.exists():
+            continue
+        img = nib.load(str(mod_path))
+        arr = np.asarray(img.get_fdata(), dtype=np.float32)
+        zooms = [round(float(z), 4) for z in img.header.get_zooms()[:3]]
+        shape = [int(d) for d in arr.shape[:3]]
+        if mod_name == "dwi":
+            ref_shape = shape
+            ref_spacing = zooms
+        fg = arr[arr > 0]
+        if fg.size == 0:
+            fg = arr.ravel()
+        modality_profiles[mod_name] = {
+            "dimensions": shape,
+            "voxel_spacing_mm": zooms,
+            "orientation": list(nib.aff2axcodes(img.affine)),
+            "foreground_voxels": int(np.count_nonzero(arr > 0)),
+            "median": round(float(np.median(fg)), 3),
+            "p95": round(float(np.percentile(fg, 95)), 3),
+            "p99": round(float(np.percentile(fg, 99)), 3),
+            "max": round(float(np.max(arr)), 3),
+        }
+
+    # Real cross-modality diffusion restriction overlap descriptor (DWI high + ADC low within foreground)
+    # Note: Reported strictly as an intensity-quantile observation, NOT an AI lesion segmentation.
+    diffusion_observation: Optional[Dict[str, Any]] = None
+    if dwi_path and dwi_path.exists() and adc_path and adc_path.exists():
+        dwi_arr = np.asarray(nib.load(str(dwi_path)).get_fdata(), dtype=np.float32)
+        adc_arr = np.asarray(nib.load(str(adc_path)).get_fdata(), dtype=np.float32)
+        if dwi_arr.shape == adc_arr.shape:
+            fg_mask = dwi_arr > 0
+            fg_count = int(np.count_nonzero(fg_mask))
+            if fg_count > 0:
+                dwi_p98 = float(np.percentile(dwi_arr[fg_mask], 98))
+                adc_fg = adc_arr[fg_mask]
+                adc_p15 = float(np.percentile(adc_fg, 15))
+                concordant_voxels = int(np.count_nonzero(fg_mask & (dwi_arr >= dwi_p98) & (adc_arr <= adc_p15)))
+                zooms = [float(z) for z in nib.load(str(dwi_path)).header.get_zooms()[:3]]
+                vox_vol_ml = float(zooms[0] * zooms[1] * zooms[2]) / 1000.0
+                diffusion_observation = {
+                    "dwi_p98_threshold": round(dwi_p98, 3),
+                    "adc_p15_threshold": round(adc_p15, 3),
+                    "concordant_hyper_dwi_hypo_adc_voxels": concordant_voxels,
+                    "concordant_volume_ml": round(concordant_voxels * vox_vol_ml, 4),
+                    "brain_foreground_voxels": fg_count,
+                    "note": (
+                        "Descriptive DWI (top 2% foreground) / ADC (bottom 15% foreground) concordance "
+                        "computed from actual voxel intensities; not a DeepISLES segmentation mask."
+                    ),
+                }
+
+    # Dataset geometry comparison against indexed ISLES 2022 / sample cases
+    dataset_comparisons: List[Dict[str, Any]] = []
+    for ref in indexed_reference_cases[:10]:
+        sp = ref.get("spatial_metadata") or {}
+        ref_dims = sp.get("dimensions")
+        ref_sp = sp.get("voxel_spacing_mm")
+        spacing_delta = None
+        if ref_spacing and ref_sp and len(ref_sp) >= 3:
+            spacing_delta = round(
+                sum(abs(a - b) for a, b in zip(ref_spacing, ref_sp[:3])) / 3.0,
+                4,
+            )
+        dataset_comparisons.append(
+            {
+                "case_identifier": ref.get("case_identifier"),
+                "dataset_id": ref.get("dataset_id"),
+                "dimensions": ref_dims,
+                "voxel_spacing_mm": ref_sp,
+                "mean_spacing_diff_mm": spacing_delta,
+                "has_expert_mask": bool(ref.get("modalities", {}).get("expert_mask")),
+            }
+        )
+
+    isles_ready = bool(dwi_path and dwi_path.exists() and adc_path and adc_path.exists())
+    ensemble_ready = bool(isles_ready and flair_path and flair_path.exists())
+
+    return {
+        "case_id": case_id,
+        "case_label": case_label,
+        "deepisles_input_compatibility": {
+            "dwi_present": bool(dwi_path and dwi_path.exists()),
+            "adc_present": bool(adc_path and adc_path.exists()),
+            "flair_present": bool(flair_path and flair_path.exists()),
+            "expert_mask_present": bool(expert_mask_path and expert_mask_path.exists()),
+            "single_model_ready": isles_ready,
+            "full_ensemble_ready": ensemble_ready,
+            "reference_dimensions": ref_shape,
+            "reference_spacing_mm": ref_spacing,
+        },
+        "modality_profiles": modality_profiles,
+        "diffusion_observation": diffusion_observation,
+        "dataset_reference_comparison": dataset_comparisons,
+    }

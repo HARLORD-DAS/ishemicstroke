@@ -57,6 +57,7 @@ export const api = {
       body: JSON.stringify({ dataset_case_id: datasetCaseId }),
     }),
   getCase: (caseId) => request(`/api/cases/${encodeURIComponent(caseId)}`),
+  interpretCase: (caseId) => request(`/api/cases/${encodeURIComponent(caseId)}/interpret`),
   uploadMriCase: (formData) =>
     request('/api/mri/upload', {
       method: 'POST',

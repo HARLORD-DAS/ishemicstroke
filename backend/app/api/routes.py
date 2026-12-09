@@ -34,6 +34,7 @@ from app.services.deepisles_service import DeepIslesService, DeepIslesUnavailabl
 from app.services.evaluation_service import evaluate_segmentation
 from app.services.mri_service import (
     build_3d_lesion_mesh,
+    compute_mri_dataset_interpretation,
     is_supported_mri_filename,
     render_slice_base64,
 )
@@ -140,6 +141,34 @@ async def get_case(
             if c.case_id == case_id:
                 return {"dataset_case": c.model_dump()}
     raise HTTPException(status_code=404, detail=f"Case '{case_id}' not found.")
+
+
+@router.get("/cases/{case_id}/interpret")
+async def interpret_case_with_dataset(
+    case_id: str,
+    user: AuthUser = Depends(optional_research_user),
+) -> Dict[str, Any]:
+    """Return quantitative MRI intensity/geometry interpretation and ISLES 2022 cohort comparison."""
+    store = _get_store()
+    case = store.get_case(case_id)
+    if case is None:
+        raise HTTPException(status_code=404, detail=f"Case '{case_id}' not found.")
+    assert_resource_owner(case.user_id, user)
+
+    indexer = _get_indexer()
+    ref_cases = [c.model_dump() for c in indexer.get_dataset_cases("isles-2022")]
+    if not ref_cases:
+        ref_cases = [c.model_dump() for c in indexer.get_dataset_cases("deepisles-sample")]
+
+    return compute_mri_dataset_interpretation(
+        case_id=case_id,
+        case_label=case.case_label,
+        dwi_path=store.get_modality_path(case_id, "dwi", preprocessed=True),
+        adc_path=store.get_modality_path(case_id, "adc", preprocessed=True),
+        flair_path=store.get_modality_path(case_id, "flair", preprocessed=True),
+        expert_mask_path=store.get_modality_path(case_id, "expert_mask", preprocessed=True),
+        indexed_reference_cases=ref_cases,
+    )
 
 
 @router.post("/mri/upload")
