@@ -180,7 +180,7 @@ export default function PreprocessingAndInference({
     <div>
       <div className="card">
         <div className="card-header">
-          <h2 className="card-title"><Cpu size={20} /> Stage 3 &amp; 4 — Pretrained DeepISLES Inference</h2>
+          <h2 className="card-title"><Cpu size={20} /> Stage 3 &amp; 4 — Lesion Segmentation</h2>
           <button className="btn btn-secondary" onClick={loadModelStatus}>Refresh Hardware Status</button>
         </div>
 
@@ -188,7 +188,7 @@ export default function PreprocessingAndInference({
           <div style={{ marginBottom: 16 }}>
             <div className="grid-4" style={{ marginBottom: 12 }}>
               <div className="metric-box">
-                <div className="metric-label">DeepISLES Repo</div>
+                <div className="metric-label">Model Runtime</div>
                 <div className="metric-value" style={{ fontSize: '1.05rem' }}>
                   {modelStatus.repo_cloned ? 'Cloned (Verified)' : 'Missing'}
                 </div>
@@ -220,7 +220,7 @@ export default function PreprocessingAndInference({
             {modelStatus.blockers?.length > 0 && !modelStatus.remote_worker?.reachable && (
               <div className="alert-box alert-warn">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, marginBottom: 6 }}>
-                  <AlertTriangle size={16} /> Local DeepISLES Execution Blockers Detected
+                  <AlertTriangle size={16} /> Local model execution blockers detected
                 </div>
                 <ul style={{ margin: '0 0 8px 18px', padding: 0 }}>
                   {modelStatus.blockers.map((b, i) => (
@@ -239,7 +239,7 @@ export default function PreprocessingAndInference({
 
         <div className="grid-2">
           <div className="card" style={{ marginBottom: 0 }}>
-            <h4 style={{ margin: '0 0 10px', color: 'var(--blue-900)' }}>Run DeepISLES Segmentation</h4>
+            <h4 style={{ margin: '0 0 10px', color: 'var(--blue-900)' }}>Run Lesion Segmentation</h4>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
               <label style={{ fontSize: '0.86rem', display: 'flex', gap: 8, alignItems: 'center' }}>
                 <input type="checkbox" checked={skullStrip} onChange={(e) => setSkullStrip(e.target.checked)} />
@@ -255,12 +255,12 @@ export default function PreprocessingAndInference({
               onClick={handleSegment}
               disabled={!activeCase || running}
             >
-              <Play size={15} /> {running ? 'Running DeepISLES...' : 'Run DeepISLES Inference'}
+              <Play size={15} /> {running ? 'Running model...' : 'Run Segmentation'}
             </button>
           </div>
 
           <div className="card" style={{ marginBottom: 0 }}>
-            <h4 style={{ margin: '0 0 10px', color: 'var(--blue-900)' }}>Import Authentic DeepISLES Output Mask</h4>
+            <h4 style={{ margin: '0 0 10px', color: 'var(--blue-900)' }}>Import Model Output Mask</h4>
             <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: 0 }}>
               If you executed DeepISLES on Google Colab, Docker, or Grand Challenge, import the resulting{' '}
               <code>lesion_msk.nii.gz</code> here for 2D/3D analysis and evaluation.
@@ -282,7 +282,7 @@ export default function PreprocessingAndInference({
 
         {errorDetail && (
           <div className="alert-box alert-error" style={{ marginTop: 14 }}>
-            <strong>DeepISLES Status:</strong>{' '}
+            <strong>Segmentation status:</strong>{' '}
             {typeof errorDetail === 'string' ? errorDetail : errorDetail.message}
           </div>
         )}
