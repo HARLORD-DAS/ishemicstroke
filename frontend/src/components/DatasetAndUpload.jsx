@@ -111,15 +111,15 @@ export default function DatasetAndUpload({ mode, onCaseActivated }) {
               <input className="input" type="file" accept=".nii,.nii.gz,.gz,.mha" onChange={(e) => setDwiFile(e.target.files?.[0] || null)} required />
             </div>
             <div>
-              <label className="field-label">ADC Map (Recommended / Required by DeepISLES)</label>
+              <label className="field-label">ADC Map (Required for segmentation)</label>
               <input className="input" type="file" accept=".nii,.nii.gz,.gz,.mha" onChange={(e) => setAdcFile(e.target.files?.[0] || null)} />
             </div>
             <div>
-              <label className="field-label">FLAIR MRI (Required for full 3-model ensemble)</label>
+              <label className="field-label">FLAIR MRI (Optional; used by the full ensemble when supported)</label>
               <input className="input" type="file" accept=".nii,.nii.gz,.gz,.mha" onChange={(e) => setFlairFile(e.target.files?.[0] || null)} />
             </div>
             <div>
-              <label className="field-label">Expert Reference Mask (Optional, for Stage 7 Evaluation)</label>
+              <label className="field-label">Expert Reference Mask (Optional; needed for quantitative evaluation)</label>
               <input className="input" type="file" accept=".nii,.nii.gz,.gz,.mha" onChange={(e) => setExpertMaskFile(e.target.files?.[0] || null)} />
             </div>
           </div>
